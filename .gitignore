@@ -1,0 +1,5 @@
+cache
+.env
+.build
+gui/Maakloei.app
+.DS_Store
