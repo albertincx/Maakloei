@@ -20,13 +20,29 @@ final class ProxyServerManager {
         }
     }
 
+    private static let autoStartKey = "maakloei.autoStartServer"
+    private static let fullOfflineKey = "maakloei.fullOffline"
+
     var state: State = .stopped
+    var autoStart: Bool = false {
+        didSet {
+            UserDefaults.standard.set(autoStart, forKey: Self.autoStartKey)
+        }
+    }
+    var fullOffline: Bool = false {
+        didSet {
+            UserDefaults.standard.set(fullOffline, forKey: Self.fullOfflineKey)
+        }
+    }
     private var process: Process?
     private var readinessTask: Task<Void, Never>?
 
-    private init() {}
+    private init() {
+        self.autoStart = UserDefaults.standard.bool(forKey: Self.autoStartKey)
+        self.fullOffline = UserDefaults.standard.bool(forKey: Self.fullOfflineKey)
+    }
 
-    func toggle(baseURL: String = "http://127.0.0.1:8080", onReady: (@MainActor () async -> Void)? = nil) {
+    func toggle(baseURL: String = "http://127.0.0.1:8082", onReady: (@MainActor () async -> Void)? = nil) {
         if state.isRunningOrStarting {
             stop()
         } else {
@@ -34,7 +50,7 @@ final class ProxyServerManager {
         }
     }
 
-    func start(baseURL: String = "http://127.0.0.1:8080", onReady: (@MainActor () async -> Void)? = nil) {
+    func start(baseURL: String = "http://127.0.0.1:8082", onReady: (@MainActor () async -> Void)? = nil) {
         guard !state.isRunningOrStarting else { return }
 
         guard let scriptPath = resolveScriptPath() else {
@@ -44,7 +60,11 @@ final class ProxyServerManager {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["python3", scriptPath]
+        var arguments = ["python3", scriptPath]
+        if fullOffline {
+            arguments.append("--offline")
+        }
+        proc.arguments = arguments
         proc.currentDirectoryURL = URL(fileURLWithPath: scriptPath).deletingLastPathComponent()
 
         var env = ProcessInfo.processInfo.environment
@@ -57,6 +77,11 @@ final class ProxyServerManager {
         ]
         let existingPath = env["PATH"] ?? "/usr/bin:/bin"
         env["PATH"] = (extraPaths + [existingPath]).joined(separator: ":")
+        if fullOffline {
+            env["UV_OFFLINE"] = "1"
+            env["HF_HUB_OFFLINE"] = "1"
+            env["TRANSFORMERS_OFFLINE"] = "1"
+        }
         proc.environment = env
 
         // Proxy logs to /tmp/mlx-proxy.log and /tmp/mlx-server.log; discard pipes to avoid buffer stalls.

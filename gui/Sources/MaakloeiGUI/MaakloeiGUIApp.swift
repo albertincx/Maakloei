@@ -28,6 +28,22 @@ struct MaakloeiGUIApp: App {
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
 
+                Toggle(
+                    "Run server on Start this app",
+                    isOn: Binding(
+                        get: { proxyManager.autoStart },
+                        set: { proxyManager.autoStart = $0 }
+                    )
+                )
+
+                Toggle(
+                    "Full offline",
+                    isOn: Binding(
+                        get: { proxyManager.fullOffline },
+                        set: { proxyManager.fullOffline = $0 }
+                    )
+                )
+
                 Divider()
 
                 Button("Stop Generation") {

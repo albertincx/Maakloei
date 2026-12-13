@@ -14,11 +14,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 
-LISTEN_PORT = 8080
+LISTEN_PORT = 8082
 BACKEND_PORT = 8081
 LISTEN_HOST = "127.0.0.1"
 API_KEY: str | None = None
+FULL_OFFLINE: bool = False
+ENABLE_GUI: bool = True
 IDLE_TIMEOUT = 300  # секунд простоя до выгрузки модели
 DEFAULT_MODEL = "mlx-community/gemma-4-e4b-it-qat-OptiQ-4bit"
 PINNED_MODEL: str | None = None
@@ -226,6 +229,54 @@ def backend_ready() -> bool:
         return False
 
 
+def _tail_server_log(offset: int) -> str:
+    try:
+        with open(SERVER_LOG_FILE, "rb") as f:
+            f.seek(offset)
+            chunk = f.read().decode("utf-8", errors="replace").strip()
+        if not chunk:
+            return ""
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        return " | ".join(lines[-4:])
+    except OSError:
+        return ""
+
+
+def _spawn_mlx_server(target_model: str, offline: bool) -> tuple[subprocess.Popen, int]:
+    try:
+        offset = os.path.getsize(SERVER_LOG_FILE)
+    except OSError:
+        offset = 0
+    cmd = ["uvx"]
+    if offline:
+        cmd.append("--offline")
+    cmd.extend([
+        "--from", MLX_LM_SPEC, "mlx_lm.server",
+        "--model", target_model,
+        "--host", "127.0.0.1",
+        "--port", str(BACKEND_PORT),
+        "--decode-concurrency", "1",
+        "--prompt-concurrency", "1",
+        "--prompt-cache-size", "1",
+        "--prompt-cache-bytes", str(KV_CACHE_BYTES),
+    ])
+    env = os.environ.copy()
+    if offline:
+        env["UV_OFFLINE"] = "1"
+    if FULL_OFFLINE:
+        env["HF_HUB_OFFLINE"] = "1"
+        env["TRANSFORMERS_OFFLINE"] = "1"
+    with open(SERVER_LOG_FILE, "ab") as logf:
+        p = subprocess.Popen(
+            cmd,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    return p, offset
+
+
 def ensure_backend(target_model: str) -> None:
     global proc, loaded_model, last_req
     with lock:
@@ -239,41 +290,40 @@ def ensure_backend(target_model: str) -> None:
             loaded_model = None
         if proc is None or proc.poll() is not None:
             loaded_model = None
-            log_proxy(f"Starting mlx_lm.server ({target_model}) on :{BACKEND_PORT}, logs -> {SERVER_LOG_FILE}")
-            with open(SERVER_LOG_FILE, "ab") as logf:
-                proc = subprocess.Popen(
-                    [
-                        "uvx", "--offline", "--from", MLX_LM_SPEC, "mlx_lm.server",
-                        "--model", target_model,
-                        "--host", "127.0.0.1",
-                        "--port", str(BACKEND_PORT),
-                        "--decode-concurrency", "1",
-                        "--prompt-concurrency", "1",
-                        "--prompt-cache-size", "1",
-                        "--prompt-cache-bytes", str(KV_CACHE_BYTES),
-                    ],
-                    stdout=logf,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            ready = False
-            for _ in range(120):
-                if stop_event.is_set():
-                    kill_proc_group(proc, wait_timeout=2.0)
-                    proc = None
-                    raise RuntimeError("Proxy is shutting down")
-                if proc.poll() is not None:
-                    code = proc.returncode
-                    proc = None
-                    log_proxy(f"mlx_lm.server exited early with code {code}; check {SERVER_LOG_FILE}")
-                    raise RuntimeError(f"mlx_lm.server exited with code {code}")
-                if backend_ready():
-                    log_proxy(f"mlx_lm.server ready (pid={proc.pid}, model={target_model})")
-                    loaded_model = target_model
-                    ready = True
+            attempts = (True,) if FULL_OFFLINE else (True, False)
+            for offline in attempts:
+                mode = "full-offline" if FULL_OFFLINE else ("offline" if offline else "online (populating uv cache)")
+                log_proxy(f"Starting mlx_lm.server ({target_model}, {mode}) on :{BACKEND_PORT}, logs -> {SERVER_LOG_FILE}")
+                proc, log_offset = _spawn_mlx_server(target_model, offline=offline)
+                ready = False
+                exited_early = False
+                max_ticks = 120 if offline else 600
+                for _ in range(max_ticks):
+                    if stop_event.is_set():
+                        kill_proc_group(proc, wait_timeout=2.0)
+                        proc = None
+                        raise RuntimeError("Proxy is shutting down")
+                    if proc.poll() is not None:
+                        code = proc.returncode
+                        proc = None
+                        detail = _tail_server_log(log_offset)
+                        if offline and not FULL_OFFLINE and ("not found in the cache" in detail or "network was disabled" in detail):
+                            log_proxy("mlx-lm missing from uv cache; retrying without --offline")
+                            exited_early = True
+                            break
+                        log_proxy(f"mlx_lm.server exited early with code {code}; check {SERVER_LOG_FILE}")
+                        suffix = f": {detail}" if detail else f" (see {SERVER_LOG_FILE})"
+                        raise RuntimeError(f"mlx_lm.server exited with code {code}{suffix}")
+                    if backend_ready():
+                        log_proxy(f"mlx_lm.server ready (pid={proc.pid}, model={target_model})")
+                        loaded_model = target_model
+                        ready = True
+                        break
+                    time.sleep(0.5)
+                if ready:
                     break
-                time.sleep(0.5)
-            if not ready:
+                if exited_early:
+                    continue
                 kill_proc_group(proc, wait_timeout=2.0)
                 proc = None
                 raise RuntimeError("Timed out waiting for mlx_lm.server to start")
@@ -296,6 +346,1089 @@ def reaper() -> None:
                 loaded_model = None
 
 
+def unload_backend(reason: str = "Manual unload via Web GUI") -> tuple[bool, str]:
+    global proc, loaded_model
+    with lock:
+        if active_requests > 0:
+            return False, "Cannot unload while a request is active"
+        if proc is None or proc.poll() is not None:
+            proc = None
+            loaded_model = None
+            return True, "No model loaded"
+        log_proxy(f"{reason}, stopping mlx_lm.server (pid={proc.pid})")
+        kill_proc_group(proc, wait_timeout=5.0)
+        proc = None
+        loaded_model = None
+        return True, "Model unloaded"
+
+
+def get_status_payload() -> dict:
+    with lock:
+        running = proc is not None and proc.poll() is None
+        cur_model = loaded_model if running else None
+        cur_active = active_requests
+        idle_sec = round(max(0.0, time.time() - last_req), 1) if (running and last_req > 0) else 0.0
+    models = [{"id": repo_id, "size_gb": round(size_gb, 2)} for repo_id, size_gb in list_local_models()]
+    return {
+        "backend_running": running,
+        "loaded_model": cur_model,
+        "pinned_model": PINNED_MODEL,
+        "active_requests": cur_active,
+        "idle_timeout": IDLE_TIMEOUT,
+        "idle_seconds": idle_sec,
+        "offline": FULL_OFFLINE,
+        "requires_api_key": bool(API_KEY),
+        "models": models,
+    }
+
+
+def read_log_tail(path: str, max_lines: int = 200) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            chunk_size = min(size, 65536)
+            f.seek(size - chunk_size)
+            text = f.read().decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        return "\n".join(lines[-max_lines:])
+    except OSError:
+        return ""
+
+
+WEB_GUI_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Maakloei — Local MLX Chat</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --bg-subtle: #f5f6f8;
+      --bg-elevated: #ffffff;
+      --border: #e2e5ea;
+      --text: #16181d;
+      --text-muted: #5c6370;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.12);
+      --danger: #dc2626;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --code-bg: #f1f3f6;
+      --user-bg: #2563eb;
+      --user-text: #ffffff;
+      --assistant-bg: #f5f6f8;
+      --radius: 12px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1115;
+        --bg-subtle: #171a21;
+        --bg-elevated: #1c2029;
+        --border: #2a2f3a;
+        --text: #e8ecf2;
+        --text-muted: #9aa3b2;
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --accent-soft: rgba(59, 130, 246, 0.16);
+        --danger: #ef4444;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --code-bg: #11141a;
+        --user-bg: #2563eb;
+        --user-text: #ffffff;
+        --assistant-bg: #171a21;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.5;
+    }
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      max-width: 1080px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 0 1 auto;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      min-width: 0;
+      max-width: 260px;
+    }
+    .status-pill #statusText {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex: 0 0 auto;
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--danger); }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 0 1 auto;
+    }
+    select, button, input, textarea {
+      font: inherit;
+      color: inherit;
+    }
+    select, input[type="text"], input[type="password"], input[type="number"] {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 13px;
+    }
+    select {
+      min-width: 140px;
+      max-width: 240px;
+      text-overflow: ellipsis;
+    }
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+    }
+    @media (max-width: 900px) {
+      header {
+        flex-wrap: wrap;
+      }
+      .header-left {
+        width: 100%;
+      }
+      .status-pill {
+        max-width: none;
+      }
+      .controls {
+        width: 100%;
+        flex-wrap: wrap;
+      }
+      .controls select {
+        flex: 1 1 200px;
+        max-width: none;
+      }
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    button.danger {
+      color: var(--danger);
+    }
+    .settings-panel {
+      display: none;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-subtle);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .settings-panel.open {
+      display: flex;
+    }
+    .logs-panel {
+      display: none;
+      flex-direction: column;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-subtle);
+      padding: 10px 16px;
+      gap: 8px;
+    }
+    .logs-panel.open {
+      display: flex;
+    }
+    .logs-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .logs-toolbar button.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+    .logs-pre {
+      margin: 0;
+      padding: 10px 12px;
+      max-height: 220px;
+      overflow: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    details.thinking {
+      margin-bottom: 8px;
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+    details.thinking summary {
+      cursor: pointer;
+      font-weight: 500;
+      user-select: none;
+    }
+    details.thinking .thinking-body {
+      margin-top: 6px;
+      white-space: pre-wrap;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .field.grow {
+      flex: 1 1 280px;
+    }
+    .field textarea {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 13px;
+      resize: vertical;
+      min-height: 36px;
+    }
+    .banner {
+      display: none;
+      padding: 8px 16px;
+      font-size: 13px;
+      background: rgba(220, 38, 38, 0.12);
+      color: var(--danger);
+      border-bottom: 1px solid rgba(220, 38, 38, 0.25);
+    }
+    .banner.show { display: block; }
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .empty-state {
+      margin: auto;
+      text-align: center;
+      max-width: 440px;
+      color: var(--text-muted);
+    }
+    .empty-state h2 {
+      margin: 0 0 8px;
+      color: var(--text);
+      font-size: 20px;
+    }
+    .msg {
+      display: flex;
+      flex-direction: column;
+      max-width: 85%;
+      gap: 4px;
+    }
+    .msg.user {
+      align-self: flex-end;
+    }
+    .msg.assistant {
+      align-self: flex-start;
+      max-width: 92%;
+    }
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      padding: 0 4px;
+    }
+    .msg.user .msg-meta {
+      justify-content: flex-end;
+    }
+    .msg-copy {
+      padding: 1px 6px;
+      font-size: 11px;
+      border-radius: 6px;
+    }
+    .bubble {
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      word-wrap: break-word;
+      overflow-wrap: anywhere;
+    }
+    .msg.user .bubble {
+      background: var(--user-bg);
+      color: var(--user-text);
+      white-space: pre-wrap;
+    }
+    .msg.assistant .bubble {
+      background: var(--assistant-bg);
+      border: 1px solid var(--border);
+    }
+    .bubble p { margin: 0 0 10px; }
+    .bubble p:last-child { margin-bottom: 0; }
+    .bubble ul, .bubble ol { margin: 6px 0 10px 20px; padding: 0; }
+    .bubble h1, .bubble h2, .bubble h3 { margin: 12px 0 6px; font-size: 1.08em; }
+    .bubble code {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      background: var(--code-bg);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+    .code-wrap {
+      position: relative;
+      margin: 8px 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--code-bg);
+    }
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 10px;
+      font-size: 11px;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+    }
+    .code-head button {
+      padding: 2px 8px;
+      font-size: 11px;
+    }
+    .code-wrap pre {
+      margin: 0;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .code-wrap pre code {
+      background: transparent;
+      padding: 0;
+    }
+    footer {
+      padding: 12px 16px 16px;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .composer {
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 8px;
+    }
+    .composer:focus-within {
+      border-color: var(--accent);
+    }
+    .composer textarea {
+      flex: 1;
+      border: none;
+      background: transparent;
+      resize: none;
+      outline: none;
+      min-height: 24px;
+      max-height: 200px;
+      padding: 4px 6px;
+      line-height: 1.45;
+    }
+    .composer-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="header-left">
+        <div class="brand">Maakloei</div>
+        <div class="status-pill" id="statusPill" title="MLX backend status">
+          <span class="dot" id="statusDot"></span>
+          <span id="statusText">Checking…</span>
+        </div>
+      </div>
+      <div class="controls">
+        <select id="modelSelect" aria-label="Select model"></select>
+        <button id="refreshBtn" type="button" title="Refresh models & status">Refresh</button>
+        <button id="unloadBtn" type="button" title="Unload model from memory">Unload</button>
+        <button id="logsBtn" type="button" title="Show server & proxy logs">Logs</button>
+        <button id="settingsBtn" type="button">Settings</button>
+        <button id="clearBtn" type="button" class="danger">New Chat</button>
+      </div>
+    </header>
+
+    <section class="settings-panel" id="settingsPanel" aria-label="Chat settings">
+      <label class="field grow">
+        System Prompt
+        <textarea id="systemPrompt" rows="1" placeholder="You are a helpful local coding assistant."></textarea>
+      </label>
+      <label class="field">
+        Temperature
+        <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.7" style="width:90px" />
+      </label>
+      <label class="field">
+        Max Tokens
+        <input id="maxTokens" type="number" min="64" max="32768" step="64" value="2048" style="width:110px" />
+      </label>
+      <label class="field" id="apiKeyField">
+        API Key (optional)
+        <input id="apiKey" type="password" placeholder="Bearer token" style="width:170px" />
+      </label>
+    </section>
+
+    <section class="logs-panel" id="logsPanel" aria-label="Server logs">
+      <div class="logs-toolbar">
+        <button id="tabServerLog" type="button" class="active">mlx-server.log</button>
+        <button id="tabProxyLog" type="button">mlx-proxy.log</button>
+        <button id="refreshLogsBtn" type="button">Refresh</button>
+        <button id="copyLogsBtn" type="button">Copy</button>
+        <span id="logsPath" style="margin-left:auto"></span>
+      </div>
+      <pre class="logs-pre" id="logsPre">Loading logs…</pre>
+    </section>
+
+    <div class="banner" id="errorBanner" role="alert"></div>
+
+    <main id="chatLog" aria-live="polite"></main>
+
+    <footer>
+      <form class="composer" id="chatForm">
+        <textarea id="promptInput" rows="1" placeholder="Ask anything… (Enter to send, Shift+Enter for newline)"></textarea>
+        <button id="stopBtn" type="button" class="danger" style="display:none">Stop</button>
+        <button id="sendBtn" type="submit" class="primary">Send</button>
+      </form>
+      <div class="composer-hint">
+        <span>100% local MLX proxy &amp; Web GUI</span>
+        <span id="timingInfo"></span>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "maakloei_web_state_v1";
+    const els = {
+      statusDot: document.getElementById("statusDot"),
+      statusText: document.getElementById("statusText"),
+      modelSelect: document.getElementById("modelSelect"),
+      refreshBtn: document.getElementById("refreshBtn"),
+      unloadBtn: document.getElementById("unloadBtn"),
+      logsBtn: document.getElementById("logsBtn"),
+      logsPanel: document.getElementById("logsPanel"),
+      tabServerLog: document.getElementById("tabServerLog"),
+      tabProxyLog: document.getElementById("tabProxyLog"),
+      refreshLogsBtn: document.getElementById("refreshLogsBtn"),
+      copyLogsBtn: document.getElementById("copyLogsBtn"),
+      logsPath: document.getElementById("logsPath"),
+      logsPre: document.getElementById("logsPre"),
+      settingsBtn: document.getElementById("settingsBtn"),
+      settingsPanel: document.getElementById("settingsPanel"),
+      clearBtn: document.getElementById("clearBtn"),
+      systemPrompt: document.getElementById("systemPrompt"),
+      temperature: document.getElementById("temperature"),
+      maxTokens: document.getElementById("maxTokens"),
+      apiKey: document.getElementById("apiKey"),
+      errorBanner: document.getElementById("errorBanner"),
+      chatLog: document.getElementById("chatLog"),
+      chatForm: document.getElementById("chatForm"),
+      promptInput: document.getElementById("promptInput"),
+      sendBtn: document.getElementById("sendBtn"),
+      stopBtn: document.getElementById("stopBtn"),
+      timingInfo: document.getElementById("timingInfo"),
+    };
+
+    let state = {
+      messages: [],
+      model: "",
+      systemPrompt: "You are a helpful, concise local coding assistant.",
+      temperature: 0.7,
+      maxTokens: 2048,
+      apiKey: "",
+    };
+    let abortCtrl = null;
+    let isGenerating = false;
+    let activeLogTab = "server";
+    let lastLogsData = { server: "", proxy: "", server_path: "", proxy_path: "" };
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) Object.assign(state, JSON.parse(raw));
+      } catch {}
+      els.systemPrompt.value = state.systemPrompt || "";
+      els.temperature.value = String(state.temperature ?? 0.7);
+      els.maxTokens.value = String(state.maxTokens ?? 2048);
+      els.apiKey.value = state.apiKey || "";
+    }
+
+    function saveState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch {}
+    }
+
+    function showError(msg) {
+      if (!msg) {
+        els.errorBanner.textContent = "";
+        els.errorBanner.classList.remove("show");
+        return;
+      }
+      els.errorBanner.textContent = msg;
+      els.errorBanner.classList.add("show");
+    }
+
+    function authHeaders() {
+      const h = { "Content-Type": "application/json" };
+      if (state.apiKey && state.apiKey.trim()) {
+        h["Authorization"] = "Bearer " + state.apiKey.trim();
+      }
+      return h;
+    }
+
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function renderMarkdown(text) {
+      const codeBlocks = [];
+      let safe = escapeHtml(text || "");
+      safe = safe.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        const idx = codeBlocks.length;
+        codeBlocks.push({ lang: lang || "code", code });
+        return `@@CODEBLOCK_${idx}@@`;
+      });
+
+      safe = safe.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+      safe = safe.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      safe = safe.replace(/(^|\n)### ([^\n]+)/g, "$1<h3>$2</h3>");
+      safe = safe.replace(/(^|\n)## ([^\n]+)/g, "$1<h2>$2</h2>");
+      safe = safe.replace(/(^|\n)# ([^\n]+)/g, "$1<h1>$2</h1>");
+
+      const paragraphs = safe.split(/\n{2,}/).map((block) => {
+        if (block.startsWith("@@CODEBLOCK_") || /^<h[1-3]>/.test(block)) {
+          return block;
+        }
+        return "<p>" + block.replace(/\n/g, "<br />") + "</p>";
+      });
+      let html = paragraphs.join("");
+
+      html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => {
+        const b = codeBlocks[Number(idx)];
+        return (
+          `<div class="code-wrap">` +
+            `<div class="code-head"><span>${b.lang}</span><button type="button" data-copy-idx="${idx}">Copy</button></div>` +
+            `<pre><code>${b.code}</code></pre>` +
+          `</div>`
+        );
+      });
+      return html;
+    }
+
+    function renderMessages() {
+      els.chatLog.innerHTML = "";
+      if (!state.messages.length) {
+        const div = document.createElement("div");
+        div.className = "empty-state";
+        div.innerHTML = "<h2>Ready to chat locally</h2><p>Select a local MLX model above and send a message. The backend starts on demand and unloads automatically when idle.</p>";
+        els.chatLog.appendChild(div);
+        return;
+      }
+      for (const m of state.messages) {
+        appendMessageNode(m.role, m.content, m.meta || "", m.reasoning || "");
+      }
+      els.chatLog.scrollTop = els.chatLog.scrollHeight;
+    }
+
+    function appendMessageNode(role, content, meta = "", reasoning = "") {
+      const empty = els.chatLog.querySelector(".empty-state");
+      if (empty) empty.remove();
+
+      const wrap = document.createElement("div");
+      wrap.className = "msg " + role;
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "msg-meta";
+      const metaLabel = document.createElement("span");
+      metaLabel.textContent = meta || (role === "user" ? "You" : (state.model || "Assistant"));
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "msg-copy";
+      copyBtn.textContent = "Copy";
+      copyBtn.dataset.copyMsg = "1";
+      metaEl.appendChild(metaLabel);
+      metaEl.appendChild(copyBtn);
+
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      if (role === "user") {
+        bubble.textContent = content;
+      } else {
+        bubble.innerHTML = renderAssistantContent(content, reasoning);
+      }
+
+      wrap.appendChild(metaEl);
+      wrap.appendChild(bubble);
+      els.chatLog.appendChild(wrap);
+      els.chatLog.scrollTop = els.chatLog.scrollHeight;
+      return bubble;
+    }
+
+    function renderAssistantContent(content, reasoning) {
+      let html = "";
+      if (reasoning && reasoning.trim()) {
+        html += `<details class="thinking"><summary>Thinking</summary><div class="thinking-body">${escapeHtml(reasoning.trim())}</div></details>`;
+      }
+      if (content) {
+        html += renderMarkdown(content);
+      }
+      return html || "…";
+    }
+
+    async function refreshLogs() {
+      if (!els.logsPanel.classList.contains("open")) return;
+      try {
+        const res = await fetch("/api/logs", { headers: authHeaders() });
+        if (!res.ok) {
+          els.logsPre.textContent = `Failed to load logs (HTTP ${res.status})`;
+          return;
+        }
+        lastLogsData = await res.json();
+        renderActiveLog();
+      } catch (err) {
+        els.logsPre.textContent = `Failed to load logs: ${err}`;
+      }
+    }
+
+    function renderActiveLog() {
+      const text = activeLogTab === "server" ? lastLogsData.server : lastLogsData.proxy;
+      const path = activeLogTab === "server" ? lastLogsData.server_path : lastLogsData.proxy_path;
+      els.logsPath.textContent = path || "";
+      els.logsPre.textContent = text || "(empty)";
+      els.logsPre.scrollTop = els.logsPre.scrollHeight;
+    }
+
+    els.chatLog.addEventListener("click", (e) => {
+      const codeBtn = e.target.closest("button[data-copy-idx]");
+      if (codeBtn) {
+        const pre = codeBtn.closest(".code-wrap")?.querySelector("pre");
+        if (!pre) return;
+        navigator.clipboard?.writeText(pre.textContent || "").then(() => {
+          const prev = codeBtn.textContent;
+          codeBtn.textContent = "Copied";
+          setTimeout(() => { codeBtn.textContent = prev; }, 1200);
+        });
+        return;
+      }
+      const msgBtn = e.target.closest("button[data-copy-msg]");
+      if (msgBtn) {
+        const bubble = msgBtn.closest(".msg")?.querySelector(".bubble");
+        if (!bubble) return;
+        navigator.clipboard?.writeText(bubble.innerText || bubble.textContent || "").then(() => {
+          const prev = msgBtn.textContent;
+          msgBtn.textContent = "Copied";
+          setTimeout(() => { msgBtn.textContent = prev; }, 1200);
+        });
+      }
+    });
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status", { headers: authHeaders() });
+        if (res.status === 401) {
+          els.statusDot.className = "dot err";
+          els.statusText.textContent = "API key required";
+          els.settingsPanel.classList.add("open");
+          showError("This proxy requires an API key. Enter it in Settings.");
+          return;
+        }
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        showError("");
+
+        if (data.active_requests > 0) {
+          els.statusDot.className = "dot warn";
+          els.statusText.textContent = "Generating…";
+        } else if (data.backend_running && data.loaded_model) {
+          els.statusDot.className = "dot ok";
+          const shortName = data.loaded_model.split("/").pop();
+          const left = Math.max(0, Math.round(data.idle_timeout - data.idle_seconds));
+          els.statusText.textContent = `Loaded: ${shortName} (${left}s idle left)`;
+        } else {
+          els.statusDot.className = "dot";
+          els.statusText.textContent = "Idle (unloaded)";
+        }
+
+        els.unloadBtn.disabled = !data.backend_running || data.active_requests > 0;
+
+        const models = data.pinned_model
+          ? [{ id: data.pinned_model, size_gb: null }]
+          : (data.models || []);
+        const prev = state.model || els.modelSelect.value;
+        els.modelSelect.innerHTML = "";
+        if (!models.length) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "No local models found";
+          els.modelSelect.appendChild(opt);
+        } else {
+          for (const m of models) {
+            const opt = document.createElement("option");
+            opt.value = m.id;
+            opt.textContent = m.size_gb != null ? `${m.id} (${m.size_gb} GB)` : m.id;
+            els.modelSelect.appendChild(opt);
+          }
+          const validPrev = models.some((m) => m.id === prev);
+          state.model = validPrev ? prev : (data.loaded_model || models[0].id);
+          els.modelSelect.value = state.model;
+          saveState();
+        }
+      } catch (err) {
+        els.statusDot.className = "dot err";
+        els.statusText.textContent = "Proxy unreachable";
+      }
+    }
+
+    async function sendMessage(text) {
+      if (!text.trim() || isGenerating) return;
+      if (!state.model) {
+        showError("No model selected. Download a local Hugging Face MLX model first.");
+        return;
+      }
+      showError("");
+      isGenerating = true;
+      els.sendBtn.disabled = true;
+      els.stopBtn.style.display = "inline-flex";
+      els.timingInfo.textContent = "Starting / generating…";
+
+      state.messages.push({ role: "user", content: text });
+      saveState();
+      appendMessageNode("user", text);
+
+      const assistantMsg = { role: "assistant", content: "", reasoning: "", meta: state.model };
+      state.messages.push(assistantMsg);
+      const bubble = appendMessageNode("assistant", "…", state.model);
+
+      const apiMessages = [];
+      if (state.systemPrompt && state.systemPrompt.trim()) {
+        apiMessages.push({ role: "system", content: state.systemPrompt.trim() });
+      }
+      for (const m of state.messages.slice(0, -1)) {
+        if (m.isError) continue;
+        if (!m.content || !m.content.trim()) continue;
+        if (m.role === "assistant" && (m.content.startsWith("Error:") || m.content === "…")) continue;
+        apiMessages.push({ role: m.role, content: m.content });
+      }
+
+      abortCtrl = new AbortController();
+      const t0 = performance.now();
+
+      try {
+        const res = await fetch("/v1/chat/completions", {
+          method: "POST",
+          headers: authHeaders(),
+          signal: abortCtrl.signal,
+          body: JSON.stringify({
+            model: state.model,
+            messages: apiMessages,
+            temperature: Number(state.temperature) || 0.7,
+            max_tokens: Number(state.maxTokens) || 2048,
+            stream: true,
+          }),
+        });
+
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const errJson = await res.json();
+            detail = errJson.error?.message || detail;
+          } catch {}
+          throw new Error(detail);
+        }
+
+        const ctype = (res.headers.get("content-type") || "").toLowerCase();
+        if (ctype.includes("text/event-stream") && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line.startsWith("data:")) continue;
+              const payload = line.slice(5).trim();
+              if (!payload || payload === "[DONE]") continue;
+              try {
+                const chunk = JSON.parse(payload);
+                const choice = chunk.choices?.[0];
+                const deltaContent = choice?.delta?.content ?? choice?.text ?? "";
+                const deltaReasoning = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? "";
+                if (deltaContent || deltaReasoning) {
+                  if (deltaContent) assistantMsg.content += deltaContent;
+                  if (deltaReasoning) assistantMsg.reasoning += deltaReasoning;
+                  bubble.innerHTML = renderAssistantContent(assistantMsg.content, assistantMsg.reasoning);
+                  els.chatLog.scrollTop = els.chatLog.scrollHeight;
+                }
+              } catch {}
+            }
+          }
+        } else {
+          const data = await res.json();
+          const msgObj = data.choices?.[0]?.message || {};
+          assistantMsg.content = msgObj.content || "";
+          assistantMsg.reasoning = msgObj.reasoning_content || msgObj.reasoning || "";
+          bubble.innerHTML = renderAssistantContent(assistantMsg.content, assistantMsg.reasoning);
+        }
+
+        if (!assistantMsg.content && !assistantMsg.reasoning) {
+          assistantMsg.isError = true;
+          assistantMsg.content = "_(empty response — check Logs)_";
+          bubble.innerHTML = renderMarkdown(assistantMsg.content);
+        }
+
+        const sec = ((performance.now() - t0) / 1000).toFixed(1);
+        els.timingInfo.textContent = `Done in ${sec}s`;
+      } catch (err) {
+        if (err.name === "AbortError") {
+          els.timingInfo.textContent = "Stopped";
+          if (!assistantMsg.content) {
+            assistantMsg.isError = true;
+            assistantMsg.content = "_(stopped)_";
+          }
+        } else {
+          showError(err.message || String(err));
+          els.timingInfo.textContent = "Error";
+          if (!assistantMsg.content) {
+            assistantMsg.isError = true;
+            assistantMsg.content = `Error: ${err.message || err}`;
+          }
+        }
+        bubble.innerHTML = renderMarkdown(assistantMsg.content);
+      } finally {
+        isGenerating = false;
+        abortCtrl = null;
+        els.sendBtn.disabled = false;
+        els.stopBtn.style.display = "none";
+        saveState();
+        refreshStatus();
+      }
+    }
+
+    function autoResize() {
+      els.promptInput.style.height = "auto";
+      els.promptInput.style.height = Math.min(els.promptInput.scrollHeight, 200) + "px";
+    }
+
+    els.promptInput.addEventListener("input", autoResize);
+    els.promptInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        els.chatForm.requestSubmit();
+      }
+    });
+
+    els.chatForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const text = els.promptInput.value;
+      if (!text.trim()) return;
+      els.promptInput.value = "";
+      autoResize();
+      sendMessage(text);
+    });
+
+    els.stopBtn.addEventListener("click", () => {
+      if (abortCtrl) abortCtrl.abort();
+    });
+
+    els.modelSelect.addEventListener("change", () => {
+      state.model = els.modelSelect.value;
+      saveState();
+    });
+
+    els.refreshBtn.addEventListener("click", refreshStatus);
+
+    els.unloadBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/unload", { method: "POST", headers: authHeaders() });
+        const data = await res.json();
+        if (!res.ok) showError(data.error || "Unload failed");
+        else showError("");
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        refreshStatus();
+      }
+    });
+
+    els.logsBtn.addEventListener("click", () => {
+      els.logsPanel.classList.toggle("open");
+      if (els.logsPanel.classList.contains("open")) refreshLogs();
+    });
+
+    els.tabServerLog.addEventListener("click", () => {
+      activeLogTab = "server";
+      els.tabServerLog.classList.add("active");
+      els.tabProxyLog.classList.remove("active");
+      renderActiveLog();
+    });
+
+    els.tabProxyLog.addEventListener("click", () => {
+      activeLogTab = "proxy";
+      els.tabProxyLog.classList.add("active");
+      els.tabServerLog.classList.remove("active");
+      renderActiveLog();
+    });
+
+    els.refreshLogsBtn.addEventListener("click", refreshLogs);
+
+    els.copyLogsBtn.addEventListener("click", () => {
+      navigator.clipboard?.writeText(els.logsPre.textContent || "").then(() => {
+        const prev = els.copyLogsBtn.textContent;
+        els.copyLogsBtn.textContent = "Copied";
+        setTimeout(() => { els.copyLogsBtn.textContent = prev; }, 1200);
+      });
+    });
+
+    els.settingsBtn.addEventListener("click", () => {
+      els.settingsPanel.classList.toggle("open");
+    });
+
+    els.clearBtn.addEventListener("click", () => {
+      if (isGenerating && abortCtrl) abortCtrl.abort();
+      state.messages = [];
+      saveState();
+      renderMessages();
+      els.timingInfo.textContent = "";
+    });
+
+    for (const [el, key] of [
+      [els.systemPrompt, "systemPrompt"],
+      [els.temperature, "temperature"],
+      [els.maxTokens, "maxTokens"],
+      [els.apiKey, "apiKey"],
+    ]) {
+      el.addEventListener("change", () => {
+        state[key] = el.value;
+        saveState();
+        if (key === "apiKey") refreshStatus();
+      });
+    }
+
+    loadState();
+    renderMessages();
+    refreshStatus();
+    setInterval(() => {
+      refreshStatus();
+      refreshLogs();
+    }, 5000);
+  </script>
+</body>
+</html>
+"""
+
+
 class Proxy(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
@@ -307,6 +1440,23 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _send_html(self, status: int, html: str) -> None:
+        data = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _check_auth(self) -> bool:
+        if API_KEY and self.command != "OPTIONS":
+            auth = self.headers.get("Authorization", "")
+            if not hmac.compare_digest(auth, f"Bearer {API_KEY}"):
+                self.send_error(401, "Unauthorized")
+                return False
+        return True
 
     def _handle_list_models(self) -> None:
         if PINNED_MODEL:
@@ -326,16 +1476,46 @@ class Proxy(http.server.BaseHTTPRequestHandler):
 
     def handle_req(self) -> None:
         global last_req, active_requests
+        path_only = self.path.split("?", 1)[0]
+
+        if ENABLE_GUI and self.command == "GET" and path_only in ("/", "/index.html"):
+            self._send_html(200, WEB_GUI_HTML)
+            return
+
+        if ENABLE_GUI and path_only == "/api/status" and self.command == "GET":
+            if not self._check_auth():
+                return
+            self._send_json(200, get_status_payload())
+            return
+
+        if ENABLE_GUI and path_only == "/api/unload" and self.command == "POST":
+            if not self._check_auth():
+                return
+            ok, msg = unload_backend()
+            self._send_json(200 if ok else 409, {"ok": ok, "message": msg, "error": None if ok else msg})
+            return
+
+        if ENABLE_GUI and path_only == "/api/logs" and self.command == "GET":
+            if not self._check_auth():
+                return
+            self._send_json(
+                200,
+                {
+                    "server": read_log_tail(SERVER_LOG_FILE),
+                    "proxy": read_log_tail(PROXY_LOG_FILE),
+                    "server_path": SERVER_LOG_FILE,
+                    "proxy_path": PROXY_LOG_FILE,
+                },
+            )
+            return
+
         if not self.path.startswith("/v1/"):
             self.send_error(404, "Not Found")
             return
-        if API_KEY and self.command != "OPTIONS":
-            auth = self.headers.get("Authorization", "")
-            if not hmac.compare_digest(auth, f"Bearer {API_KEY}"):
-                self.send_error(401, "Unauthorized")
-                return
+        if not self._check_auth():
+            return
 
-        if self.command == "GET" and self.path.split("?", 1)[0] == "/v1/models":
+        if self.command == "GET" and path_only == "/v1/models":
             self._handle_list_models()
             return
 
@@ -405,7 +1585,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 log_proxy(f"Backend error on {self.command} {self.path}: {e}")
                 if not headers_sent:
-                    self.send_error(502, str(e))
+                    self._send_json(502, {"error": {"message": str(e), "type": "backend_error"}})
             finally:
                 with lock:
                     active_requests -= 1
@@ -434,15 +1614,22 @@ if __name__ == "__main__":
         signal.signal(signal.SIGHUP, stop)
     atexit.register(cleanup)
 
-    parser = argparse.ArgumentParser(description="Lazy MLX proxy with inference queue")
+    parser = argparse.ArgumentParser(description="Lazy MLX proxy with inference queue and built-in Web GUI")
     parser.add_argument("--model", help="Pin a specific Hugging Face model ID (otherwise chosen per request)")
     parser.add_argument("--interactive", action="store_true", help="Interactively pick/download a pinned model at startup")
     parser.add_argument("--host", default=LISTEN_HOST, help="Bind host (use 0.0.0.0 for Docker access)")
-    parser.add_argument("--api-key", default=None, help="Optional Bearer token required on /v1/* requests")
+    parser.add_argument("--port", type=int, default=LISTEN_PORT, help=f"Listen port (default: {LISTEN_PORT})")
+    parser.add_argument("--api-key", default=None, help="Optional Bearer token required on /v1/* and /api/* requests")
+    parser.add_argument("--offline", action="store_true", help="Strict offline mode: never contact PyPI or Hugging Face Hub")
+    parser.add_argument("--no-gui", action="store_true", help="Disable the built-in Web GUI at /")
+    parser.add_argument("--open", action="store_true", help="Open the Web GUI in the default browser on startup")
     args = parser.parse_args()
 
     LISTEN_HOST = args.host
+    LISTEN_PORT = args.port
     API_KEY = args.api_key
+    FULL_OFFLINE = args.offline
+    ENABLE_GUI = not args.no_gui
     try:
         if args.model:
             PINNED_MODEL = args.model
@@ -454,8 +1641,12 @@ if __name__ == "__main__":
         http_server = http.server.ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Proxy)
         http_server.daemon_threads = True
         mode_desc = f"pinned={PINNED_MODEL}" if PINNED_MODEL else "dynamic (choose in client via /v1/models)"
-        log_proxy(f"MLX proxy listening on http://{LISTEN_HOST}:{LISTEN_PORT} -> :{BACKEND_PORT} ({mode_desc})")
+        gui_url = f"http://{'127.0.0.1' if LISTEN_HOST == '0.0.0.0' else LISTEN_HOST}:{LISTEN_PORT}/"
+        gui_desc = f", Web GUI -> {gui_url}" if ENABLE_GUI else ", Web GUI disabled"
+        log_proxy(f"MLX proxy listening on http://{LISTEN_HOST}:{LISTEN_PORT} -> :{BACKEND_PORT} ({mode_desc}{gui_desc})")
         threading.Thread(target=reaper, daemon=True).start()
+        if ENABLE_GUI and args.open:
+            threading.Timer(0.4, lambda: webbrowser.open(gui_url)).start()
         http_server.serve_forever()
     except (KeyboardInterrupt, EOFError, SystemExit):
         pass

@@ -6,7 +6,7 @@ Maakloei is a lightweight, local-first coding agent for Apple Silicon (macOS). I
 
 ## Features
 
-- **Lazy MLX Proxy (`mlx-lazy-proxy.py`)**: Starts `mlx_lm.server` on demand, automatically unloads the model after idle timeout (default 5 minutes) to free Unified Memory, caps KV cache size, and queues Metal inference requests safely.
+- **Lazy MLX Proxy + Built-in Web GUI (`mlx-lazy-proxy.py`)**: Starts `mlx_lm.server` on demand, automatically unloads the model after idle timeout (default 5 minutes) to free Unified Memory, caps KV cache size, queues Metal inference requests safely, and serves a zero-dependency Web GUI at `http://127.0.0.1:8082/` from the same single Python file.
 - **Native macOS App (`gui/`)**: SwiftUI desktop client with chat history persistence, workspace folder picker, model switcher, Markdown + code block rendering, and built-in proxy server start/stop controls.
 - **Privacy-first**: Everything runs on `127.0.0.1` using your local Hugging Face / MLX models.
 
@@ -18,16 +18,19 @@ Maakloei is a lightweight, local-first coding agent for Apple Silicon (macOS). I
 
 ## Quick Start
 
-### 1. Start the Lazy MLX Proxy
+### 1. Start the Lazy MLX Proxy & Web GUI (Single File)
 
 ```bash
-python3 mlx-lazy-proxy.py
+python3 mlx-lazy-proxy.py --open
 ```
 
-By default it listens on `http://127.0.0.1:8080`, proxies to `mlx_lm.server` on port `8081`, and unloads idle models automatically.
+By default it listens on `http://127.0.0.1:8082` (serving both the built-in Web GUI at `/` and the OpenAI-compatible API at `/v1/*`), proxies to `mlx_lm.server` on port `8081`, and unloads idle models automatically.
 
 Optional flags:
-- `--api-key <token>`: Require a Bearer token on `/v1/*` requests.
+- `--open`: Open the Web GUI in your default browser on startup.
+- `--port <port>`: Change the listen port (default `8082`).
+- `--no-gui`: Disable the Web GUI and run API-only.
+- `--api-key <token>`: Require a Bearer token on `/v1/*` and `/api/*` requests.
 
 ### 2. Build & Run the macOS App
 

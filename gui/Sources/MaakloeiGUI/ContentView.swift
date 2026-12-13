@@ -5,6 +5,7 @@ struct ContentView: View {
     @Bindable var engine: AgentEngine
     @Bindable var proxyManager: ProxyServerManager
     @State private var prompt: String = ""
+    @State private var showServerLogs: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -14,8 +15,17 @@ struct ContentView: View {
             Divider()
             composerBar
         }
+        .sheet(isPresented: $showServerLogs) {
+            ServerLogsSheet()
+        }
         .task {
-            await engine.fetchModels()
+            if proxyManager.autoStart && !proxyManager.state.isRunningOrStarting {
+                proxyManager.start(baseURL: engine.baseURL) {
+                    await engine.fetchModels()
+                }
+            } else {
+                await engine.fetchModels()
+            }
         }
     }
 
@@ -24,10 +34,13 @@ struct ContentView: View {
             Button {
                 pickFolder()
             } label: {
-                Label(URL(fileURLWithPath: engine.workDir).lastPathComponent, systemImage: "folder")
-                    .lineLimit(1)
+                Label(
+                    engine.workDir.isEmpty ? "Select Folder…" : URL(fileURLWithPath: engine.workDir).lastPathComponent,
+                    systemImage: "folder"
+                )
+                .lineLimit(1)
             }
-            .help(engine.workDir)
+            .help(engine.workDir.isEmpty ? "Select a project working directory" : engine.workDir)
 
             Spacer()
 
@@ -45,7 +58,7 @@ struct ContentView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 280)
+                    .frame(maxWidth: 240)
                 }
 
                 Button {
@@ -70,21 +83,43 @@ struct ContentView: View {
     }
 
     private var serverControl: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(serverStatusColor)
-                .frame(width: 8, height: 8)
-            Button {
-                proxyManager.toggle(baseURL: engine.baseURL) {
-                    await engine.fetchModels()
+        HStack(spacing: 10) {
+            Toggle("Run server on Start this app", isOn: $proxyManager.autoStart)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(.caption)
+                .lineLimit(1)
+
+            Toggle("Full offline", isOn: $proxyManager.fullOffline)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(.caption)
+                .lineLimit(1)
+                .help("Prevent uv (PyPI) and Hugging Face Hub network requests. Restart server to apply.")
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(serverStatusColor)
+                    .frame(width: 8, height: 8)
+                Button {
+                    proxyManager.toggle(baseURL: engine.baseURL) {
+                        await engine.fetchModels()
+                    }
+                } label: {
+                    Label(
+                        proxyManager.state.isRunningOrStarting ? "Stop Server" : "Start Server",
+                        systemImage: proxyManager.state.isRunningOrStarting ? "stop.fill" : "play.fill"
+                    )
                 }
-            } label: {
-                Label(
-                    proxyManager.state.isRunningOrStarting ? "Stop Server" : "Start Server",
-                    systemImage: proxyManager.state.isRunningOrStarting ? "stop.fill" : "play.fill"
-                )
+                .help(serverStatusHelp)
+
+                Button {
+                    showServerLogs = true
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                }
+                .help("Show server logs")
             }
-            .help(serverStatusHelp)
         }
     }
 
@@ -196,6 +231,12 @@ struct ContentView: View {
     }
 
     private func submitPrompt() {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if engine.workDir.isEmpty {
+            pickFolder()
+            guard !engine.workDir.isEmpty else { return }
+        }
         let text = prompt
         prompt = ""
         engine.send(prompt: text)
@@ -206,7 +247,9 @@ struct ContentView: View {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: engine.workDir)
+        if !engine.workDir.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: engine.workDir)
+        }
         if panel.runModal() == .OK, let url = panel.url {
             engine.setWorkDir(url.path)
         }
@@ -220,15 +263,19 @@ private struct EntryRow: View {
     var body: some View {
         switch entry.kind {
         case .user(let text):
-            HStack(alignment: .bottom, spacing: 6) {
+            HStack {
                 Spacer(minLength: 60)
-                CopyButton(text: text)
-                Text(text)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(0.16))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(text)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.accentColor.opacity(0.16))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                    CopyButton(text: text)
+                        .padding(.trailing, 4)
+                }
             }
 
         case .assistant(let text, let elapsed, let usage):
@@ -338,10 +385,14 @@ private struct EntryRow: View {
             )
 
         case .status(let message, let isError):
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(isError ? .red : .secondary)
-                .padding(.horizontal, 4)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(isError ? .red : .secondary)
+                    .textSelection(.enabled)
+                CopyButton(text: message)
+            }
+            .padding(.horizontal, 4)
         }
     }
 }
@@ -365,5 +416,110 @@ private struct CopyButton: View {
         }
         .buttonStyle(.borderless)
         .help(copied ? "Copied" : "Copy")
+    }
+}
+
+private struct ServerLogsSheet: View {
+    enum LogSource: String, CaseIterable, Identifiable {
+        case proxy = "Proxy"
+        case server = "MLX Server"
+
+        var id: String { rawValue }
+
+        var path: String {
+            switch self {
+            case .proxy: return "/tmp/mlx-proxy.log"
+            case .server: return "/tmp/mlx-server.log"
+            }
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedLog: LogSource = .server
+    @State private var logText: String = ""
+    @State private var copied: Bool = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Server Logs")
+                    .font(.headline)
+
+                Picker("Log", selection: $selectedLog) {
+                    ForEach(LogSource.allCases) { source in
+                        Text(source.rawValue).tag(source)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 220)
+
+                Spacer()
+
+                Button {
+                    loadLog()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("Refresh logs")
+
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(logText, forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        copied = false
+                    }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .foregroundStyle(copied ? .green : .primary)
+                }
+                .disabled(logText.isEmpty)
+                .help(copied ? "Copied" : "Copy logs")
+
+                Button("Clear") {
+                    try? "".write(toFile: selectedLog.path, atomically: true, encoding: .utf8)
+                    loadLog()
+                }
+                .disabled(logText.isEmpty)
+
+                Button("Done") {
+                    dismiss()
+                }
+                .keyboardShortcut(.escape, modifiers: [])
+            }
+            .padding(12)
+            .background(.bar)
+
+            Divider()
+
+            ScrollView {
+                if logText.isEmpty {
+                    Text("No logs yet at \(selectedLog.path)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                } else {
+                    Text(logText)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+        }
+        .frame(minWidth: 640, minHeight: 420)
+        .task(id: selectedLog) {
+            while !Task.isCancelled {
+                loadLog()
+                try? await Task.sleep(for: .milliseconds(1500))
+            }
+        }
+    }
+
+    private func loadLog() {
+        logText = (try? String(contentsOfFile: selectedLog.path, encoding: .utf8)) ?? ""
     }
 }

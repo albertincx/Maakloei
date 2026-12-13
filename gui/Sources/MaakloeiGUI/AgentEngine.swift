@@ -81,10 +81,27 @@ struct ChatEntry: Identifiable, Codable {
     }
 }
 
+private enum SafePathError: Error, Sendable {
+    case invalidWorkDir
+    case outsideWorkDir
+    case protectedPath
+
+    var message: String {
+        switch self {
+        case .invalidWorkDir:
+            return "Error: invalid or unsafe working directory"
+        case .outsideWorkDir:
+            return "Error: path is outside working directory"
+        case .protectedPath:
+            return "Error: access to protected path (.git or .env) is not allowed"
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class AgentEngine {
-    var baseURL: String = "http://127.0.0.1:8080"
+    var baseURL: String = "http://127.0.0.1:8082"
     var workDir: String
     var models: [String] = []
     var selectedModel: String = "" {
@@ -116,27 +133,42 @@ final class AgentEngine {
         loadHistory()
     }
 
+    nonisolated static func isValidWorkDir(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let home = fm.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolved != "/", resolved != "/Users", resolved != home else {
+            return false
+        }
+        return true
+    }
+
     private static func resolveInitialWorkDir() -> String {
         let fm = FileManager.default
-        let isValidDir: (String?) -> String? = { path in
-            guard let path, !path.isEmpty, path != "/" else { return nil }
-            var isDir: ObjCBool = false
-            return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue ? path : nil
+        let validPath: (String?) -> String? = { path in
+            guard let path, Self.isValidWorkDir(path) else { return nil }
+            return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
         }
 
         // 1. Prefer the shell's working directory when launched via `open ./gui/Maakloei.app`
-        if let pwd = isValidDir(ProcessInfo.processInfo.environment["PWD"]) {
+        if let pwd = validPath(ProcessInfo.processInfo.environment["PWD"]) {
             return pwd
         }
         // 2. Fallback to process current directory (e.g. direct binary launch)
-        if let cwd = isValidDir(fm.currentDirectoryPath) {
+        if let cwd = validPath(fm.currentDirectoryPath) {
             return cwd
         }
         // 3. Fallback to last selected folder (e.g. launched from Finder/Spotlight)
-        if let saved = isValidDir(UserDefaults.standard.string(forKey: "maakloei.workDir")) {
+        if let saved = validPath(UserDefaults.standard.string(forKey: "maakloei.workDir")) {
             return saved
         }
-        return fm.homeDirectoryForCurrentUser.path
+        // Never fall back to `/` or the user's home directory; require explicit project folder selection.
+        return ""
     }
 
     func loadMoreHistory(count: Int = 20) {
@@ -198,8 +230,17 @@ final class AgentEngine {
     }
 
     func setWorkDir(_ path: String) {
-        workDir = path
-        UserDefaults.standard.set(path, forKey: "maakloei.workDir")
+        guard Self.isValidWorkDir(path) else {
+            entries.append(ChatEntry(kind: .status("Refusing to use root or home directory as working directory. Please select a project subfolder.", isError: true)))
+            return
+        }
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        if resolved != workDir {
+            cancel()
+            apiMessages.removeAll()
+        }
+        workDir = resolved
+        UserDefaults.standard.set(resolved, forKey: "maakloei.workDir")
     }
 
     func clearChat() {
@@ -234,6 +275,10 @@ final class AgentEngine {
     func send(prompt: String) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRunning else { return }
+        guard Self.isValidWorkDir(workDir) else {
+            entries.append(ChatEntry(kind: .status("Please select a valid project folder first (root and home directories are not allowed).", isError: true)))
+            return
+        }
 
         if apiMessages.isEmpty {
             apiMessages.append(APIMessage(role: "system", content: loadSystemPrompt(workDir: workDir), toolCalls: nil, toolCallId: nil))
@@ -326,18 +371,20 @@ final class AgentEngine {
     }
 
     private func loadSystemPrompt(workDir: String) -> String {
-        var base = "You are a coding agent. Always start with grep to locate relevant files and line numbers before calling read_file. Use read_file with start_line and end_line to read only the needed lines, then call edit_file."
+        var base = "You are a helpful coding assistant confined to the project working directory. For greetings, casual messages, or general questions that do not require inspecting project files, reply directly in plain text without calling any tools. Never call edit_file unless the user explicitly asks to modify code. Only when the user asks to inspect or edit project files: start with grep to locate relevant files and line numbers, use read_file with start_line and end_line to read only the needed lines, and use relative paths within the project folder only."
+        if case .success(let projectAgentsURL) = Self.resolveSafePath(workDir: workDir, relativePath: "AGENTS.md"),
+           (try? projectAgentsURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+           let data = try? Data(contentsOf: projectAgentsURL),
+           let text = String(data: data, encoding: .utf8),
+           !text.isEmpty {
+            base += "\n\n# Project Rules\n" + text
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let paths = [
-            URL(fileURLWithPath: workDir).appendingPathComponent("AGENTS.md").path,
-            URL(fileURLWithPath: home).appendingPathComponent(".config/agent/AGENTS.md").path
-        ]
-        for path in paths {
-            if let data = FileManager.default.contents(atPath: path),
-               let text = String(data: data, encoding: .utf8),
-               !text.isEmpty {
-                base += "\n\n# Project Rules\n" + text
-            }
+        let globalPath = URL(fileURLWithPath: home).appendingPathComponent(".config/agent/AGENTS.md").path
+        if let data = FileManager.default.contents(atPath: globalPath),
+           let text = String(data: data, encoding: .utf8),
+           !text.isEmpty {
+            base += "\n\n# Project Rules\n" + text
         }
         return base
     }
@@ -440,16 +487,19 @@ final class AgentEngine {
     ]
 
     nonisolated private static func execTool(workDir: String, name: String, rawArgs: String) -> String {
+        guard Self.isValidWorkDir(workDir) else {
+            return SafePathError.invalidWorkDir.message
+        }
         let argsData = rawArgs.data(using: .utf8) ?? Data()
         let args = (try? JSONSerialization.jsonObject(with: argsData) as? [String: Any]) ?? [:]
 
         switch name {
         case "list_files":
-            let rootURL = URL(fileURLWithPath: workDir).standardizedFileURL
+            let rootURL = URL(fileURLWithPath: workDir).resolvingSymlinksInPath().standardizedFileURL
             let fm = FileManager.default
             guard let enumerator = fm.enumerator(
                 at: rootURL,
-                includingPropertiesForKeys: [.isDirectoryKey],
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey],
                 options: [.skipsHiddenFiles]
             ) else {
                 return "Error: unable to list files"
@@ -462,18 +512,37 @@ final class AgentEngine {
                     enumerator.skipDescendants()
                     continue
                 }
-                let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if !isDir {
-                    let full = fileURL.standardizedFileURL.path
-                    let rel = full.hasPrefix(rootPrefix) ? String(full.dropFirst(rootPrefix.count)) : full
-                    files.append(rel)
+                let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey])
+                if values?.isSymbolicLink == true {
+                    let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL
+                    guard resolved.path.hasPrefix(rootPrefix) else { continue }
+                    let relResolved = String(resolved.path.dropFirst(rootPrefix.count))
+                    if Self.isProtectedComponents(relResolved.split(separator: "/")) { continue }
+                    let targetValues = try? resolved.resourceValues(forKeys: [.isRegularFileKey])
+                    guard targetValues?.isRegularFile == true else { continue }
+                } else if values?.isDirectory == true {
+                    continue
                 }
+                let full = fileURL.standardizedFileURL.path
+                guard full.hasPrefix(rootPrefix) else { continue }
+                let rel = String(full.dropFirst(rootPrefix.count))
+                if Self.isProtectedComponents(rel.split(separator: "/")) { continue }
+                files.append(rel)
             }
             return files.sorted().joined(separator: "\n")
 
         case "read_file":
             guard let path = args["path"] as? String else { return "Error: missing path" }
-            let full = URL(fileURLWithPath: workDir).appendingPathComponent(path)
+            let full: URL
+            switch Self.resolveSafePath(workDir: workDir, relativePath: path) {
+            case .success(let url):
+                full = url
+            case .failure(let err):
+                return err.message
+            }
+            guard (try? full.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
+                return "Error: file does not exist or is not a regular file"
+            }
             do {
                 let text = try String(contentsOf: full, encoding: .utf8)
                 let startLine = (args["start_line"] as? Int) ?? 0
@@ -498,7 +567,16 @@ final class AgentEngine {
                   let newText = args["new_text"] as? String else {
                 return "Error: missing arguments"
             }
-            let full = URL(fileURLWithPath: workDir).appendingPathComponent(path)
+            let full: URL
+            switch Self.resolveSafePath(workDir: workDir, relativePath: path) {
+            case .success(let url):
+                full = url
+            case .failure(let err):
+                return err.message
+            }
+            guard (try? full.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
+                return "Error: file does not exist or is not a regular file"
+            }
             do {
                 let content = try String(contentsOf: full, encoding: .utf8)
                 let updated: String
@@ -524,10 +602,21 @@ final class AgentEngine {
 
         case "grep":
             guard let pattern = args["pattern"] as? String else { return "Error: missing pattern" }
+            let rootURL = URL(fileURLWithPath: workDir).resolvingSymlinksInPath().standardizedFileURL
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/grep")
-            process.arguments = ["-rnEI", "--exclude-dir=.git", "--exclude-dir=node_modules", "--", pattern, "."]
-            process.currentDirectoryURL = URL(fileURLWithPath: workDir)
+            process.arguments = [
+                "-rnEI",
+                "--exclude-dir=.git",
+                "--exclude-dir=node_modules",
+                "--exclude=.git",
+                "--exclude=.env",
+                "--exclude=.env.*",
+                "--",
+                pattern,
+                "."
+            ]
+            process.currentDirectoryURL = rootURL
 
             let pipe = Pipe()
             process.standardOutput = pipe
@@ -545,6 +634,94 @@ final class AgentEngine {
         default:
             return "Unknown tool"
         }
+    }
+
+    nonisolated private static func isProtectedComponents<S: StringProtocol>(_ components: [S]) -> Bool {
+        for comp in components {
+            if comp.lowercased() == ".git" {
+                return true
+            }
+        }
+        if let last = components.last?.lowercased() {
+            if last == ".env" {
+                return true
+            }
+            if last.hasPrefix(".env.") {
+                let allowedTemplates: Set<String> = [".env.example", ".env.sample", ".env.template"]
+                if !allowedTemplates.contains(last) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func resolveSafePath(workDir: String, relativePath: String) -> Result<URL, SafePathError> {
+        guard Self.isValidWorkDir(workDir) else {
+            return .failure(.invalidWorkDir)
+        }
+        guard !relativePath.isEmpty,
+              !relativePath.contains("\0"),
+              !relativePath.hasPrefix("/"),
+              !relativePath.hasPrefix("~") else {
+            return .failure(.outsideWorkDir)
+        }
+
+        let rawParts = relativePath.split(separator: "/")
+        guard !rawParts.contains("..") else {
+            return .failure(.outsideWorkDir)
+        }
+        if Self.isProtectedComponents(rawParts) {
+            return .failure(.protectedPath)
+        }
+
+        let rootURL = URL(fileURLWithPath: workDir).resolvingSymlinksInPath().standardizedFileURL
+        let rootPath = rootURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+
+        let candidateURL = rootURL.appendingPathComponent(relativePath).standardizedFileURL
+        guard candidateURL.path.hasPrefix(rootPrefix) else {
+            return .failure(.outsideWorkDir)
+        }
+
+        let relCandidate = String(candidateURL.path.dropFirst(rootPrefix.count))
+        let candidateParts = relCandidate.split(separator: "/").map(String.init)
+        guard !candidateParts.isEmpty else {
+            return .failure(.outsideWorkDir)
+        }
+        if Self.isProtectedComponents(candidateParts) {
+            return .failure(.protectedPath)
+        }
+
+        let fm = FileManager.default
+        var currentURL = rootURL
+        for part in candidateParts {
+            currentURL = currentURL.appendingPathComponent(part)
+            if let dest = try? fm.destinationOfSymbolicLink(atPath: currentURL.path) {
+                let destURL: URL
+                if dest.hasPrefix("/") {
+                    destURL = URL(fileURLWithPath: dest).standardizedFileURL
+                } else {
+                    destURL = currentURL.deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL
+                }
+                let resolvedDest = destURL.resolvingSymlinksInPath().standardizedFileURL
+                guard resolvedDest.path == rootPath || resolvedDest.path.hasPrefix(rootPrefix) else {
+                    return .failure(.outsideWorkDir)
+                }
+            }
+        }
+
+        let resolvedURL = candidateURL.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedURL.path.hasPrefix(rootPrefix) else {
+            return .failure(.outsideWorkDir)
+        }
+
+        let resolvedRel = String(resolvedURL.path.dropFirst(rootPrefix.count))
+        if Self.isProtectedComponents(resolvedRel.split(separator: "/")) {
+            return .failure(.protectedPath)
+        }
+
+        return .success(resolvedURL)
     }
 
     nonisolated private static func replaceTrimmedLines(in content: String, old: String, new: String) -> String? {
