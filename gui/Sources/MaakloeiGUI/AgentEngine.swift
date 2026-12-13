@@ -111,10 +111,32 @@ final class AgentEngine {
     }
 
     init() {
-        let savedDir = UserDefaults.standard.string(forKey: "maakloei.workDir")
-        self.workDir = savedDir ?? FileManager.default.currentDirectoryPath
+        self.workDir = Self.resolveInitialWorkDir()
         self.selectedModel = UserDefaults.standard.string(forKey: "maakloei.selectedModel") ?? ""
         loadHistory()
+    }
+
+    private static func resolveInitialWorkDir() -> String {
+        let fm = FileManager.default
+        let isValidDir: (String?) -> String? = { path in
+            guard let path, !path.isEmpty, path != "/" else { return nil }
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue ? path : nil
+        }
+
+        // 1. Prefer the shell's working directory when launched via `open ./gui/Maakloei.app`
+        if let pwd = isValidDir(ProcessInfo.processInfo.environment["PWD"]) {
+            return pwd
+        }
+        // 2. Fallback to process current directory (e.g. direct binary launch)
+        if let cwd = isValidDir(fm.currentDirectoryPath) {
+            return cwd
+        }
+        // 3. Fallback to last selected folder (e.g. launched from Finder/Spotlight)
+        if let saved = isValidDir(UserDefaults.standard.string(forKey: "maakloei.workDir")) {
+            return saved
+        }
+        return fm.homeDirectoryForCurrentUser.path
     }
 
     func loadMoreHistory(count: Int = 20) {
