@@ -111,8 +111,15 @@ final class AgentEngine {
             }
         }
     }
+    enum ActivityPhase: Equatable {
+        case idle
+        case thinking
+        case runningTool(String)
+    }
+
     var entries: [ChatEntry] = []
     var isRunning: Bool = false
+    var activityPhase: ActivityPhase = .idle
     var isLoadingModels: Bool = false
     var runStartDate: Date?
 
@@ -299,12 +306,14 @@ final class AgentEngine {
 
             defer {
                 self.isRunning = false
+                self.activityPhase = .idle
                 self.runStartDate = nil
                 self.currentTask = nil
             }
 
             do {
                 while !Task.isCancelled {
+                    self.activityPhase = .thinking
                     let (msg, usage) = try await Self.callLLM(
                         endpoint: endpoint,
                         model: activeModel,
@@ -324,6 +333,7 @@ final class AgentEngine {
 
                     for tc in toolCalls {
                         try Task.checkCancellation()
+                        self.activityPhase = .runningTool(tc.function.name)
                         let toolEntryID = UUID()
                         let toolStart = Date()
                         self.appendEntry(

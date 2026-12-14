@@ -132,6 +132,13 @@ struct ContentView: View {
                             .onSubmit {
                                 connectToServer()
                             }
+                        HStack(spacing: 4) {
+                            Text("Fast server for MacBook:")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Link("rapidmlx.com", destination: URL(string: "https://rapidmlx.com")!)
+                                .font(.caption)
+                        }
                         HStack {
                             Spacer()
                             Button("Cancel") {
@@ -218,13 +225,24 @@ struct ContentView: View {
                             EntryRow(entry: entry)
                                 .id(entry.id)
                         }
+                        if engine.isRunning && engine.activityPhase == .thinking {
+                            ThinkingIndicatorRow(startDate: engine.runStartDate)
+                                .id("thinking-indicator")
+                        }
                     }
                 }
                 .padding(16)
             }
             .onChange(of: engine.entries.count) { _, _ in
-                if let last = engine.entries.last {
+                if engine.isRunning && engine.activityPhase == .thinking {
+                    proxy.scrollTo("thinking-indicator", anchor: .bottom)
+                } else if let last = engine.entries.last {
                     proxy.scrollTo(last.id, anchor: .bottom)
+                }
+            }
+            .onChange(of: engine.activityPhase) { _, phase in
+                if phase == .thinking {
+                    proxy.scrollTo("thinking-indicator", anchor: .bottom)
                 }
             }
         }
@@ -568,5 +586,37 @@ private struct ServerLogsSheet: View {
 
     private func loadLog() {
         logText = (try? String(contentsOfFile: selectedLog.path, encoding: .utf8)) ?? ""
+    }
+}
+
+private struct ThinkingIndicatorRow: View {
+    let startDate: Date?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            TimelineView(.periodic(from: startDate ?? .now, by: 0.45)) { ctx in
+                let step = Int(ctx.date.timeIntervalSinceReferenceDate / 0.45) % 4
+                let dots = String(repeating: ".", count: step)
+                Text("Thinking\(dots)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 74, alignment: .leading)
+            }
+            if let startDate {
+                TimelineView(.periodic(from: startDate, by: 1.0)) { ctx in
+                    let secs = max(0, Int(ctx.date.timeIntervalSince(startDate)))
+                    Text("\(secs)s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
