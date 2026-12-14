@@ -6,6 +6,8 @@ struct ContentView: View {
     @Bindable var proxyManager: ProxyServerManager
     @State private var prompt: String = ""
     @State private var showServerLogs: Bool = false
+    @State private var showConnectPopover: Bool = false
+    @State private var connectURL: String = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -114,12 +116,57 @@ struct ContentView: View {
                 .help(serverStatusHelp)
 
                 Button {
+                    connectURL = engine.baseURL
+                    showConnectPopover = true
+                } label: {
+                    Label("Connect", systemImage: "link")
+                }
+                .help("Connect to an existing MLX proxy server")
+                .popover(isPresented: $showConnectPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Connect to Server")
+                            .font(.headline)
+                        TextField("http://127.0.0.1:8082", text: $connectURL)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 260)
+                            .onSubmit {
+                                connectToServer()
+                            }
+                        HStack {
+                            Spacer()
+                            Button("Cancel") {
+                                showConnectPopover = false
+                            }
+                            Button("Connect") {
+                                connectToServer()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(connectURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(14)
+                }
+
+                Button {
                     showServerLogs = true
                 } label: {
                     Image(systemName: "doc.text.magnifyingglass")
                 }
                 .help("Show server logs")
             }
+        }
+    }
+
+    private func connectToServer() {
+        var cleaned = connectURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        guard !cleaned.isEmpty else { return }
+        engine.baseURL = cleaned
+        showConnectPopover = false
+        Task {
+            await engine.fetchModels()
         }
     }
 

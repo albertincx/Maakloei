@@ -371,7 +371,7 @@ final class AgentEngine {
     }
 
     private func loadSystemPrompt(workDir: String) -> String {
-        var base = "You are a helpful coding assistant confined to the project working directory. For greetings, casual messages, or general questions that do not require inspecting project files, reply directly in plain text without calling any tools. Never call edit_file unless the user explicitly asks to modify code. Only when the user asks to inspect or edit project files: start with grep to locate relevant files and line numbers, use read_file with start_line and end_line to read only the needed lines, and use relative paths within the project folder only."
+        var base = "You are a helpful coding assistant confined to the project working directory. For greetings, casual messages, or general questions that do not require inspecting project files, reply directly in plain text without calling any tools. Use web_search when the user asks for up-to-date information from the internet. Never call edit_file unless the user explicitly asks to modify code. Only when the user asks to inspect or edit project files: start with grep to locate relevant files and line numbers, use read_file with start_line and end_line to read only the needed lines, and use relative paths within the project folder only."
         if case .success(let projectAgentsURL) = Self.resolveSafePath(workDir: workDir, relativePath: "AGENTS.md"),
            (try? projectAgentsURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
            let data = try? Data(contentsOf: projectAgentsURL),
@@ -481,6 +481,21 @@ final class AgentEngine {
                         "new_text": ["type": "string"]
                     ],
                     "required": ["path", "old_text", "new_text"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "web_search",
+                "description": "Search the internet for up-to-date information, documentation, or answers.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "query": ["type": "string", "description": "The search query."],
+                        "max_results": ["type": "integer", "description": "Maximum number of results to return (default 5, max 10)."]
+                    ],
+                    "required": ["query"]
                 ]
             ]
         ]
@@ -631,9 +646,50 @@ final class AgentEngine {
                 return "Error: \(error.localizedDescription)"
             }
 
+        case "web_search":
+            guard let toolURL = Self.resolveWebToolURL() else {
+                return "Error: web_tool binary not found. Please rebuild the app using gui/build.sh."
+            }
+            let process = Process()
+            process.executableURL = toolURL
+            process.arguments = [rawArgs]
+
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            do {
+                try process.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                let out = String(data: data, encoding: .utf8) ?? ""
+                return out.isEmpty ? "No results found" : out
+            } catch {
+                return "Error: \(error.localizedDescription)"
+            }
+
         default:
             return "Unknown tool"
         }
+    }
+
+    nonisolated private static func resolveWebToolURL() -> URL? {
+        let fm = FileManager.default
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            let bundled = execDir.appendingPathComponent("web_tool")
+            if fm.isExecutableFile(atPath: bundled.path) {
+                return bundled
+            }
+        }
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        for candidate in [
+            cwd.appendingPathComponent("web_tool"),
+            cwd.appendingPathComponent("gui/web_tool")
+        ] {
+            if fm.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     nonisolated private static func isProtectedComponents<S: StringProtocol>(_ components: [S]) -> Bool {

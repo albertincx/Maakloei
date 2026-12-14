@@ -19,6 +19,9 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_PATH" "$MACOS_DIR/MaakloeiGUI"
 
+echo "Building web_tool..."
+go build -o "$MACOS_DIR/web_tool" "$SCRIPT_DIR/web_tool.go"
+
 ICON_SRC="$SCRIPT_DIR/AppIcon.png"
 if [ -f "$ICON_SRC" ]; then
     ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
