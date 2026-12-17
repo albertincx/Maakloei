@@ -458,8 +458,16 @@ final class AgentEngine {
             "type": "function",
             "function": [
                 "name": "list_files",
-                "description": "List all files in the project folder",
-                "parameters": ["type": "object", "properties": [String: Any]()]
+                "description": "List files in the project folder or a specific subdirectory",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "path": [
+                            "type": "string",
+                            "description": "Optional relative subdirectory path within the project (defaults to project root)."
+                        ]
+                    ]
+                ]
             ]
         ],
         [
@@ -522,8 +530,28 @@ final class AgentEngine {
         case "list_files":
             let rootURL = URL(fileURLWithPath: workDir).resolvingSymlinksInPath().standardizedFileURL
             let fm = FileManager.default
+            let targetURL: URL
+            if let rawPath = args["path"] as? String {
+                let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed == "." || trimmed == "./" {
+                    targetURL = rootURL
+                } else {
+                    switch Self.resolveSafePath(workDir: workDir, relativePath: trimmed) {
+                    case .success(let resolved):
+                        var isDir: ObjCBool = false
+                        guard fm.fileExists(atPath: resolved.path, isDirectory: &isDir), isDir.boolValue else {
+                            return "Error: directory not found: \(trimmed)"
+                        }
+                        targetURL = resolved
+                    case .failure(let err):
+                        return err.message
+                    }
+                }
+            } else {
+                targetURL = rootURL
+            }
             guard let enumerator = fm.enumerator(
-                at: rootURL,
+                at: targetURL,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey],
                 options: [.skipsHiddenFiles]
             ) else {

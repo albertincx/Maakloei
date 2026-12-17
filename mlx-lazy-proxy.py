@@ -242,16 +242,45 @@ def _tail_server_log(offset: int) -> str:
         return ""
 
 
-def _spawn_mlx_server(target_model: str, offline: bool) -> tuple[subprocess.Popen, int]:
+def _find_local_mlx_python() -> str | None:
+    script_dir = pathlib.Path(__file__).resolve().parent
+    candidates = [
+        script_dir / ".venv" / "bin" / "python",
+        pathlib.Path(sys.executable),
+    ]
+    seen: set[str] = set()
+    for candidate in candidates:
+        py = str(candidate)
+        if py in seen or not candidate.is_file():
+            continue
+        seen.add(py)
+        try:
+            res = subprocess.run(
+                [py, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('mlx_lm.server') else 1)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                return py
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def _spawn_mlx_server(target_model: str, offline: bool, local_python: str | None = None) -> tuple[subprocess.Popen, int]:
     try:
         offset = os.path.getsize(SERVER_LOG_FILE)
     except OSError:
         offset = 0
-    cmd = ["uvx"]
-    if offline:
-        cmd.append("--offline")
+    if local_python:
+        cmd = [local_python, "-m", "mlx_lm.server"]
+    else:
+        cmd = ["uvx"]
+        if offline:
+            cmd.append("--offline")
+        cmd.extend(["--from", MLX_LM_SPEC, "mlx_lm.server"])
     cmd.extend([
-        "--from", MLX_LM_SPEC, "mlx_lm.server",
         "--model", target_model,
         "--host", "127.0.0.1",
         "--port", str(BACKEND_PORT),
@@ -263,6 +292,8 @@ def _spawn_mlx_server(target_model: str, offline: bool) -> tuple[subprocess.Pope
     env = os.environ.copy()
     if offline:
         env["UV_OFFLINE"] = "1"
+    else:
+        env.pop("UV_OFFLINE", None)
     if FULL_OFFLINE:
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
@@ -290,14 +321,21 @@ def ensure_backend(target_model: str) -> None:
             loaded_model = None
         if proc is None or proc.poll() is not None:
             loaded_model = None
-            attempts = (True,) if FULL_OFFLINE else (True, False)
+            local_python = _find_local_mlx_python()
+            if local_python:
+                attempts = (True,)
+            else:
+                attempts = (True,) if FULL_OFFLINE else (True, False)
             for offline in attempts:
-                mode = "full-offline" if FULL_OFFLINE else ("offline" if offline else "online (populating uv cache)")
+                if local_python:
+                    mode = "local-venv, full-offline" if FULL_OFFLINE else "local-venv"
+                else:
+                    mode = "full-offline" if FULL_OFFLINE else ("offline" if offline else "online (populating uv cache)")
                 log_proxy(f"Starting mlx_lm.server ({target_model}, {mode}) on :{BACKEND_PORT}, logs -> {SERVER_LOG_FILE}")
-                proc, log_offset = _spawn_mlx_server(target_model, offline=offline)
+                proc, log_offset = _spawn_mlx_server(target_model, offline=offline, local_python=local_python)
                 ready = False
                 exited_early = False
-                max_ticks = 120 if offline else 600
+                max_ticks = 120 if (local_python or offline) else 600
                 for _ in range(max_ticks):
                     if stop_event.is_set():
                         kill_proc_group(proc, wait_timeout=2.0)
@@ -307,7 +345,7 @@ def ensure_backend(target_model: str) -> None:
                         code = proc.returncode
                         proc = None
                         detail = _tail_server_log(log_offset)
-                        if offline and not FULL_OFFLINE and ("not found in the cache" in detail or "network was disabled" in detail):
+                        if not local_python and offline and not FULL_OFFLINE and ("not found in the cache" in detail or "network was disabled" in detail):
                             log_proxy("mlx-lm missing from uv cache; retrying without --offline")
                             exited_early = True
                             break
