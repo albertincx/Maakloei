@@ -81,6 +81,28 @@ struct ChatEntry: Identifiable, Codable {
     }
 }
 
+struct ChatSession: Identifiable, Codable {
+    let id: UUID
+    var title: String
+    let createdAt: Date
+    var updatedAt: Date
+    var entries: [ChatEntry]
+
+    init(
+        id: UUID = UUID(),
+        title: String = "New Chat",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        entries: [ChatEntry] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.entries = entries
+    }
+}
+
 private enum SafePathError: Error, Sendable {
     case invalidWorkDir
     case outsideWorkDir
@@ -118,26 +140,35 @@ final class AgentEngine {
     }
 
     var entries: [ChatEntry] = []
+    var sessions: [ChatSession] = []
+    var activeSessionID: UUID?
     var isRunning: Bool = false
     var activityPhase: ActivityPhase = .idle
     var isLoadingModels: Bool = false
     var runStartDate: Date?
 
-    private var allHistory: [ChatEntry] = []
     private var apiMessages: [APIMessage] = []
     private var currentTask: Task<Void, Never>?
 
     private static let retentionInterval: TimeInterval = 365 * 24 * 60 * 60
     private static let initialVisibleCount = 10
 
+    private var activeSessionEntries: [ChatEntry] {
+        guard let id = activeSessionID,
+              let session = sessions.first(where: { $0.id == id }) else {
+            return []
+        }
+        return session.entries
+    }
+
     var hasOlderHistory: Bool {
-        entries.count < allHistory.count
+        entries.count < activeSessionEntries.count
     }
 
     init() {
         self.workDir = Self.resolveInitialWorkDir()
         self.selectedModel = UserDefaults.standard.string(forKey: "maakloei.selectedModel") ?? ""
-        loadHistory()
+        loadSessions()
     }
 
     nonisolated static func isValidWorkDir(_ path: String) -> Bool {
@@ -179,38 +210,84 @@ final class AgentEngine {
     }
 
     func loadMoreHistory(count: Int = 20) {
-        let newCount = min(allHistory.count, entries.count + count)
-        entries = Array(allHistory.suffix(newCount))
+        let all = activeSessionEntries
+        let newCount = min(all.count, entries.count + count)
+        entries = Array(all.suffix(newCount))
     }
 
-    private static var historyFileURL: URL {
+    private static var appSupportDir: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         let dir = appSupport.appendingPathComponent("Maakloei", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("history.json")
+        return dir
     }
 
-    private func loadHistory() {
-        let url = Self.historyFileURL
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([ChatEntry].self, from: data) else {
+    private static var sessionsFileURL: URL {
+        appSupportDir.appendingPathComponent("chats.json")
+    }
+
+    private static var legacyHistoryFileURL: URL {
+        appSupportDir.appendingPathComponent("history.json")
+    }
+
+    private static func titleFromEntries(_ entries: [ChatEntry]) -> String {
+        for entry in entries {
+            if case .user(let text) = entry.kind {
+                let singleLine = text
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !singleLine.isEmpty {
+                    return singleLine.count > 48 ? String(singleLine.prefix(48)) + "…" : singleLine
+                }
+            }
+        }
+        return "New Chat"
+    }
+
+    private func loadSessions() {
+        let cutoff = Date().addingTimeInterval(-Self.retentionInterval)
+        if let data = try? Data(contentsOf: Self.sessionsFileURL),
+           let decoded = try? JSONDecoder().decode([ChatSession].self, from: data) {
+            let valid = decoded
+                .filter { $0.updatedAt >= cutoff }
+                .sorted { $0.updatedAt > $1.updatedAt }
+            sessions = valid
+            if let first = valid.first {
+                activeSessionID = first.id
+                entries = Array(first.entries.suffix(Self.initialVisibleCount))
+                rebuildAPIMessages(from: first.entries)
+            }
+            if valid.count != decoded.count {
+                saveSessions()
+            }
             return
         }
-        let cutoff = Date().addingTimeInterval(-Self.retentionInterval)
-        let valid = decoded.filter { $0.timestamp >= cutoff }
-        allHistory = valid
-        entries = Array(valid.suffix(Self.initialVisibleCount))
-        if valid.count != decoded.count {
-            saveHistory()
+
+        // Migrate legacy single-stream history.json if present
+        if let data = try? Data(contentsOf: Self.legacyHistoryFileURL),
+           let decoded = try? JSONDecoder().decode([ChatEntry].self, from: data) {
+            let valid = decoded.filter { $0.timestamp >= cutoff }
+            guard !valid.isEmpty else { return }
+            let migrated = ChatSession(
+                title: Self.titleFromEntries(valid),
+                createdAt: valid.first?.timestamp ?? Date(),
+                updatedAt: valid.last?.timestamp ?? Date(),
+                entries: valid
+            )
+            sessions = [migrated]
+            activeSessionID = migrated.id
+            entries = Array(valid.suffix(Self.initialVisibleCount))
+            rebuildAPIMessages(from: valid)
+            saveSessions()
         }
     }
 
-    private func saveHistory() {
+    private func saveSessions() {
         let cutoff = Date().addingTimeInterval(-Self.retentionInterval)
-        allHistory.removeAll { $0.timestamp < cutoff }
-        let snapshot = allHistory
-        let url = Self.historyFileURL
+        sessions.removeAll { $0.updatedAt < cutoff }
+        let snapshot = sessions
+        let url = Self.sessionsFileURL
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: url, options: .atomic)
@@ -218,11 +295,53 @@ final class AgentEngine {
         }
     }
 
+    private func rebuildAPIMessages(from sessionEntries: [ChatEntry]) {
+        apiMessages.removeAll()
+        if !workDir.isEmpty {
+            let systemPrompt = loadSystemPrompt(workDir: workDir)
+            apiMessages.append(APIMessage(role: "system", content: systemPrompt, toolCalls: nil, toolCallId: nil))
+        }
+        for entry in sessionEntries {
+            switch entry.kind {
+            case .user(let text):
+                apiMessages.append(APIMessage(role: "user", content: text, toolCalls: nil, toolCallId: nil))
+            case .assistant(let text, _, _):
+                apiMessages.append(APIMessage(role: "assistant", content: text, toolCalls: nil, toolCallId: nil))
+            case .tool, .status:
+                break
+            }
+        }
+    }
+
+    private func ensureActiveSession(for entry: ChatEntry) -> Int {
+        if let id = activeSessionID, let idx = sessions.firstIndex(where: { $0.id == id }) {
+            return idx
+        }
+        let session = ChatSession(
+            title: Self.titleFromEntries([entry]),
+            createdAt: entry.timestamp,
+            updatedAt: entry.timestamp,
+            entries: []
+        )
+        sessions.insert(session, at: 0)
+        activeSessionID = session.id
+        return 0
+    }
+
     private func appendEntry(_ entry: ChatEntry, persist: Bool = true) {
         entries.append(entry)
         if persist {
-            allHistory.append(entry)
-            saveHistory()
+            let idx = ensureActiveSession(for: entry)
+            sessions[idx].entries.append(entry)
+            sessions[idx].updatedAt = entry.timestamp
+            if sessions[idx].title == "New Chat" {
+                sessions[idx].title = Self.titleFromEntries(sessions[idx].entries)
+            }
+            if idx != 0 {
+                let updated = sessions.remove(at: idx)
+                sessions.insert(updated, at: 0)
+            }
+            saveSessions()
         }
     }
 
@@ -230,14 +349,18 @@ final class AgentEngine {
         if let idx = entries.firstIndex(where: { $0.id == id }) {
             entries[idx].kind = kind
         }
-        if let idx = allHistory.firstIndex(where: { $0.id == id }) {
-            allHistory[idx].kind = kind
+        if let sessionID = activeSessionID,
+           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+           let eIdx = sessions[sIdx].entries.firstIndex(where: { $0.id == id }) {
+            sessions[sIdx].entries[eIdx].kind = kind
+            sessions[sIdx].updatedAt = Date()
+            saveSessions()
         }
-        saveHistory()
     }
 
     func setWorkDir(_ path: String) {
         guard Self.isValidWorkDir(path) else {
+            AppLogger.warning("Refused invalid working directory: \(path)")
             entries.append(ChatEntry(kind: .status("Refusing to use root or home directory as working directory. Please select a project subfolder.", isError: true)))
             return
         }
@@ -250,10 +373,49 @@ final class AgentEngine {
         UserDefaults.standard.set(resolved, forKey: "maakloei.workDir")
     }
 
-    func clearChat() {
+    func deleteEntry(id: UUID) {
+        entries.removeAll { $0.id == id }
+        if let sessionID = activeSessionID,
+           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+            sessions[sIdx].entries.removeAll { $0.id == id }
+            saveSessions()
+        }
+    }
+
+    func startNewChat() {
         cancel()
+        activeSessionID = nil
         entries.removeAll()
         apiMessages.removeAll()
+    }
+
+    func selectSession(id: UUID) {
+        guard id != activeSessionID,
+              let session = sessions.first(where: { $0.id == id }) else {
+            return
+        }
+        cancel()
+        activeSessionID = session.id
+        entries = Array(session.entries.suffix(Self.initialVisibleCount))
+        rebuildAPIMessages(from: session.entries)
+    }
+
+    func deleteSession(id: UUID) {
+        sessions.removeAll { $0.id == id }
+        saveSessions()
+        if activeSessionID == id {
+            if let next = sessions.first {
+                activeSessionID = next.id
+                entries = Array(next.entries.suffix(Self.initialVisibleCount))
+                rebuildAPIMessages(from: next.entries)
+            } else {
+                startNewChat()
+            }
+        }
+    }
+
+    func clearChat() {
+        startNewChat()
     }
 
     func cancel() {
@@ -275,6 +437,7 @@ final class AgentEngine {
                 selectedModel = ids.first ?? ""
             }
         } catch {
+            AppLogger.error("Failed to load models from \(baseURL): \(error.localizedDescription)")
             entries.append(ChatEntry(kind: .status("Failed to load models from \(baseURL): \(error.localizedDescription)", isError: true)))
         }
     }
@@ -355,6 +518,9 @@ final class AgentEngine {
                         try Task.checkCancellation()
 
                         let duration = Date().timeIntervalSince(toolStart)
+                        if output.hasPrefix("Error:") {
+                            AppLogger.error("Tool \(tc.function.name) failed: \(output)")
+                        }
                         self.updateEntry(
                             id: toolEntryID,
                             kind: .tool(
@@ -375,6 +541,7 @@ final class AgentEngine {
             } catch let urlErr as URLError where urlErr.code == .cancelled {
                 self.entries.append(ChatEntry(kind: .status("Cancelled.", isError: false)))
             } catch {
+                AppLogger.error("Agent error: \(error.localizedDescription)")
                 self.entries.append(ChatEntry(kind: .status("Error: \(error.localizedDescription)", isError: true)))
             }
         }
@@ -558,10 +725,16 @@ final class AgentEngine {
                 return "Error: unable to list files"
             }
             var files: [String] = []
+            let maxFiles = 200
+            var truncated = false
+            let ignoredDirs: Set<String> = [
+                ".git", "node_modules", ".build", "build", "dist",
+                "DerivedData", "target", "venv", ".venv", "__pycache__", "Pods"
+            ]
             let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
             for case let fileURL as URL in enumerator {
                 let name = fileURL.lastPathComponent
-                if name == ".git" || name == "node_modules" {
+                if ignoredDirs.contains(name) {
                     enumerator.skipDescendants()
                     continue
                 }
@@ -580,9 +753,17 @@ final class AgentEngine {
                 guard full.hasPrefix(rootPrefix) else { continue }
                 let rel = String(full.dropFirst(rootPrefix.count))
                 if Self.isProtectedComponents(rel.split(separator: "/")) { continue }
+                if files.count >= maxFiles {
+                    truncated = true
+                    break
+                }
                 files.append(rel)
             }
-            return files.sorted().joined(separator: "\n")
+            var result = files.sorted().joined(separator: "\n")
+            if truncated {
+                result += "\n… (truncated at \(maxFiles) files; pass a `path` subdirectory to narrow results)"
+            }
+            return result
 
         case "read_file":
             guard let path = args["path"] as? String else { return "Error: missing path" }
@@ -643,8 +824,10 @@ final class AgentEngine {
                         updated = normContent.replacingCharacters(in: range, with: normNew)
                     } else if let replaced = Self.replaceTrimmedLines(in: normContent, old: normOld, new: normNew) {
                         updated = replaced
+                    } else if let replaced = Self.replaceNormalizedWhitespaceLines(in: normContent, old: normOld, new: normNew) {
+                        updated = replaced
                     } else {
-                        return "Error: old_text not found in file"
+                        return Self.oldTextNotFoundError(in: normContent, old: normOld)
                     }
                 }
                 try updated.write(to: full, atomically: true, encoding: .utf8)
@@ -819,25 +1002,78 @@ final class AgentEngine {
     }
 
     nonisolated private static func replaceTrimmedLines(in content: String, old: String, new: String) -> String? {
+        return replaceLines(in: content, old: old, new: new) { line in
+            line.trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    nonisolated private static func replaceNormalizedWhitespaceLines(in content: String, old: String, new: String) -> String? {
+        return replaceLines(in: content, old: old, new: new) { line in
+            line.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        }
+    }
+
+    nonisolated private static func replaceLines(
+        in content: String,
+        old: String,
+        new: String,
+        normalize: (String) -> String
+    ) -> String? {
         let fileLines = content.components(separatedBy: "\n")
-        let oldLines = old.trimmingCharacters(in: CharacterSet(charactersIn: "\n")).components(separatedBy: "\n")
-        guard !oldLines.isEmpty, oldLines.count <= fileLines.count else { return nil }
+        let oldTrimmed = old.trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+        let newTrimmed = new.trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+        let oldLines = oldTrimmed.components(separatedBy: "\n")
+        guard !oldTrimmed.isEmpty, !oldLines.isEmpty, oldLines.count <= fileLines.count else { return nil }
+
+        let normOldLines = oldLines.map(normalize)
+        var matchIndex: Int?
 
         for i in 0...(fileLines.count - oldLines.count) {
             var matched = true
             for j in 0..<oldLines.count {
-                if fileLines[i + j].trimmingCharacters(in: .whitespaces) != oldLines[j].trimmingCharacters(in: .whitespaces) {
+                if normalize(fileLines[i + j]) != normOldLines[j] {
                     matched = false
                     break
                 }
             }
             if matched {
-                var result = Array(fileLines[0..<i])
-                result.append(contentsOf: new.components(separatedBy: "\n"))
-                result.append(contentsOf: fileLines[(i + oldLines.count)...])
-                return result.joined(separator: "\n")
+                if matchIndex != nil {
+                    // Ambiguous match: refuse to guess
+                    return nil
+                }
+                matchIndex = i
             }
         }
-        return nil
+
+        guard let i = matchIndex else { return nil }
+        var result = Array(fileLines[0..<i])
+        if !newTrimmed.isEmpty {
+            result.append(contentsOf: newTrimmed.components(separatedBy: "\n"))
+        }
+        result.append(contentsOf: fileLines[(i + oldLines.count)...])
+        return result.joined(separator: "\n")
+    }
+
+    nonisolated private static func oldTextNotFoundError(in content: String, old: String) -> String {
+        let fileLines = content.components(separatedBy: "\n")
+        let oldLines = old
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        if let firstAnchor = oldLines.first {
+            let normAnchor = firstAnchor.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            if let matchIdx = fileLines.firstIndex(where: {
+                $0.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") == normAnchor
+            }) {
+                let start = max(0, matchIdx)
+                let end = min(fileLines.count - 1, matchIdx + max(oldLines.count, 5))
+                let snippet = (start...end).map { "\($0 + 1): \(fileLines[$0])" }.joined(separator: "\n")
+                return "Error: old_text not found in file. Nearest match starts at line \(start + 1):\n\(snippet)\nUse the exact lines from the file before retrying edit_file."
+            }
+        }
+
+        return "Error: old_text not found in file. Call read_file to inspect the exact current contents before retrying."
     }
 }

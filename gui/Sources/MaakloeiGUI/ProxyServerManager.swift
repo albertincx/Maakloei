@@ -54,6 +54,7 @@ final class ProxyServerManager {
         guard !state.isRunningOrStarting else { return }
 
         guard let scriptPath = resolveScriptPath() else {
+            AppLogger.error("ProxyServerManager: mlx-lazy-proxy.py not found")
             state = .error("mlx-lazy-proxy.py not found")
             return
         }
@@ -98,6 +99,7 @@ final class ProxyServerManager {
                     if terminated.terminationStatus == 0 || terminated.terminationReason == .uncaughtSignal {
                         self.state = .stopped
                     } else {
+                        AppLogger.error("ProxyServerManager: exited with code \(terminated.terminationStatus)")
                         self.state = .error("Exited with code \(terminated.terminationStatus)")
                     }
                 }
@@ -107,6 +109,7 @@ final class ProxyServerManager {
         do {
             try proc.run()
         } catch {
+            AppLogger.error("ProxyServerManager: failed to launch: \(error.localizedDescription)")
             state = .error("Failed to launch: \(error.localizedDescription)")
             return
         }
@@ -126,6 +129,7 @@ final class ProxyServerManager {
                 }
             } else if self.process === proc {
                 self.stop()
+                AppLogger.error("ProxyServerManager: server failed to become ready")
                 self.state = .error("Server failed to become ready")
             }
         }
