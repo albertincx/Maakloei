@@ -557,7 +557,7 @@ final class AgentEngine {
     }
 
     private func loadSystemPrompt(workDir: String) -> String {
-        var base = "You are a helpful coding assistant confined to the project working directory. For greetings, casual messages, or general questions that do not require inspecting project files, reply directly in plain text without calling any tools. Use web_search when the user asks for up-to-date information from the internet. Never call edit_file unless the user explicitly asks to modify code. Only when the user asks to inspect or edit project files: start with grep to locate relevant files and line numbers, use read_file with start_line and end_line to read only the needed lines, and use relative paths within the project folder only."
+        var base = "You are a helpful coding assistant confined to the project working directory. For greetings, casual messages, or general questions that do not require inspecting project files, reply directly in plain text without calling any tools. Use web_search when the user asks for up-to-date information from the internet. Never call edit_file unless the user explicitly asks to modify code. Only when the user asks to inspect or edit project files: start with grep to locate relevant files and line numbers, after calling list_files always call grep first to find relevant symbols and line numbers before calling read_file, use read_file with start_line and end_line to read only the needed lines, if read_file fails because a path is a directory call list_files with that path, and use relative paths within the project folder only."
         if case .success(let projectAgentsURL) = Self.resolveSafePath(workDir: workDir, relativePath: "AGENTS.md"),
            (try? projectAgentsURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
            let data = try? Data(contentsOf: projectAgentsURL),
@@ -634,7 +634,7 @@ final class AgentEngine {
             "type": "function",
             "function": [
                 "name": "list_files",
-                "description": "List files in the project folder or a specific subdirectory",
+                "description": "List files in the project folder or a specific subdirectory. After calling list_files, use grep first to locate relevant symbols and line numbers before calling read_file.",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -783,8 +783,12 @@ final class AgentEngine {
             case .failure(let err):
                 return err.message
             }
-            guard (try? full.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
-                return "Error: file does not exist or is not a regular file"
+            let fileValues = try? full.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+            if fileValues?.isDirectory == true {
+                return "Error: '\(path)' is a directory, not a file. Call list_files with path=\"\(path)\" to see its contents."
+            }
+            guard fileValues?.isRegularFile == true else {
+                return "Error: file '\(path)' does not exist or is not a regular file. Call list_files to check available files."
             }
             do {
                 let text = try String(contentsOf: full, encoding: .utf8)
@@ -817,8 +821,12 @@ final class AgentEngine {
             case .failure(let err):
                 return err.message
             }
-            guard (try? full.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
-                return "Error: file does not exist or is not a regular file"
+            let fileValues = try? full.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+            if fileValues?.isDirectory == true {
+                return "Error: '\(path)' is a directory, not a file. Call list_files with path=\"\(path)\" to see its contents."
+            }
+            guard fileValues?.isRegularFile == true else {
+                return "Error: file '\(path)' does not exist or is not a regular file. Call list_files to check available files."
             }
             do {
                 let content = try String(contentsOf: full, encoding: .utf8)
