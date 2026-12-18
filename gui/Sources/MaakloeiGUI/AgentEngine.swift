@@ -123,7 +123,13 @@ private enum SafePathError: Error, Sendable {
 @MainActor
 @Observable
 final class AgentEngine {
-    var baseURL: String = "http://127.0.0.1:8082"
+    var baseURL: String = "http://127.0.0.1:8082" {
+        didSet {
+            if !baseURL.isEmpty {
+                UserDefaults.standard.set(baseURL, forKey: "maakloei.baseURL")
+            }
+        }
+    }
     var workDir: String
     var models: [String] = []
     var selectedModel: String = "" {
@@ -166,6 +172,9 @@ final class AgentEngine {
     }
 
     init() {
+        if let savedURL = UserDefaults.standard.string(forKey: "maakloei.baseURL"), !savedURL.isEmpty {
+            self.baseURL = savedURL
+        }
         self.workDir = Self.resolveInitialWorkDir()
         self.selectedModel = UserDefaults.standard.string(forKey: "maakloei.selectedModel") ?? ""
         loadSessions()
