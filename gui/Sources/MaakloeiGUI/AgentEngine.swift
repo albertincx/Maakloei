@@ -123,6 +123,71 @@ private enum SafePathError: Error, Sendable {
     }
 }
 
+private final class SessionPersistenceQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latestSnapshot: [ChatSession]?
+    private var isScheduled = false
+    private let queue = DispatchQueue(label: "maakloei.sessions.save", qos: .utility)
+
+    func scheduleSave(_ sessions: [ChatSession], to url: URL) {
+        lock.lock()
+        latestSnapshot = sessions
+        let shouldDispatch = !isScheduled
+        if shouldDispatch {
+            isScheduled = true
+        }
+        lock.unlock()
+
+        guard shouldDispatch else { return }
+        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.flush(to: url)
+        }
+    }
+
+    private func flush(to url: URL) {
+        while true {
+            lock.lock()
+            guard let snapshot = latestSnapshot else {
+                isScheduled = false
+                lock.unlock()
+                return
+            }
+            latestSnapshot = nil
+            lock.unlock()
+
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+}
+
+private final class CancellableProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var isCancelled = false
+
+    func attach(_ proc: Process) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if isCancelled {
+            return false
+        }
+        process = proc
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let proc = process
+        lock.unlock()
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class AgentEngine {
@@ -131,6 +196,11 @@ final class AgentEngine {
             if !baseURL.isEmpty {
                 UserDefaults.standard.set(baseURL, forKey: "maakloei.baseURL")
             }
+        }
+    }
+    var apiKey: String = "" {
+        didSet {
+            UserDefaults.standard.set(apiKey, forKey: "maakloei.apiKey")
         }
     }
     var workDir: String
@@ -183,6 +253,11 @@ final class AgentEngine {
 
     private static let retentionInterval: TimeInterval = 365 * 24 * 60 * 60
     private static let initialVisibleCount = 10
+    private static let maxPersistedToolOutputChars = 16_000
+    private static let maxHistoryPromptBytes = 140_000
+    nonisolated private static let maxReadFileChars = 32_000
+    nonisolated private static let maxGrepOutputBytes = 24_000
+    private static let persistenceQueue = SessionPersistenceQueue()
 
     private var activeSessionEntries: [ChatEntry] {
         guard let id = activeSessionID,
@@ -200,6 +275,7 @@ final class AgentEngine {
         if let savedURL = UserDefaults.standard.string(forKey: "maakloei.baseURL"), !savedURL.isEmpty {
             self.baseURL = savedURL
         }
+        self.apiKey = UserDefaults.standard.string(forKey: "maakloei.apiKey") ?? ""
         self.workDir = Self.resolveInitialWorkDir()
         self.recentWorkDirs = Self.loadRecentWorkDirs(initial: self.workDir)
         self.selectedModel = UserDefaults.standard.string(forKey: "maakloei.selectedModel") ?? ""
@@ -280,12 +356,53 @@ final class AgentEngine {
         return "New Chat"
     }
 
+    private static func sanitizeLoadedEntries(_ entries: [ChatEntry]) -> (entries: [ChatEntry], changed: Bool) {
+        var changed = false
+        let cleaned = entries.map { entry -> ChatEntry in
+            var copy = entry
+            if case .tool(let name, let arguments, let output, let isRunning, let duration) = copy.kind {
+                let fixedOutput = Self.capToolOutputForStorage(
+                    isRunning && output.isEmpty ? "Interrupted." : output
+                )
+                if isRunning || fixedOutput != output {
+                    copy.kind = .tool(
+                        name: name,
+                        arguments: arguments,
+                        output: fixedOutput,
+                        isRunning: false,
+                        duration: duration
+                    )
+                    changed = true
+                }
+            }
+            return copy
+        }
+        return (cleaned, changed)
+    }
+
+    private static func capToolOutputForStorage(_ output: String) -> String {
+        guard output.count > maxPersistedToolOutputChars else { return output }
+        let omitted = output.count - maxPersistedToolOutputChars
+        return String(output.prefix(maxPersistedToolOutputChars))
+            + "\n… [truncated \(omitted) chars for storage]"
+    }
+
     private func loadSessions() {
         let cutoff = Date().addingTimeInterval(-Self.retentionInterval)
         if let data = try? Data(contentsOf: Self.sessionsFileURL),
            let decoded = try? JSONDecoder().decode([ChatSession].self, from: data) {
+            var didSanitize = false
             let valid = decoded
                 .filter { $0.updatedAt >= cutoff }
+                .map { session -> ChatSession in
+                    var copy = session
+                    let (sanitized, changed) = Self.sanitizeLoadedEntries(copy.entries)
+                    if changed {
+                        copy.entries = sanitized
+                        didSanitize = true
+                    }
+                    return copy
+                }
                 .sorted { $0.updatedAt > $1.updatedAt }
             sessions = valid
             if let first = valid.first {
@@ -295,7 +412,7 @@ final class AgentEngine {
                 }
                 entries = Array(first.entries.suffix(Self.initialVisibleCount))
             }
-            if valid.count != decoded.count {
+            if valid.count != decoded.count || didSanitize {
                 saveSessions()
             }
             return
@@ -304,17 +421,17 @@ final class AgentEngine {
         // Migrate legacy single-stream history.json if present
         if let data = try? Data(contentsOf: Self.legacyHistoryFileURL),
            let decoded = try? JSONDecoder().decode([ChatEntry].self, from: data) {
-            let valid = decoded.filter { $0.timestamp >= cutoff }
-            guard !valid.isEmpty else { return }
+            let (sanitized, _) = Self.sanitizeLoadedEntries(decoded.filter { $0.timestamp >= cutoff })
+            guard !sanitized.isEmpty else { return }
             let migrated = ChatSession(
-                title: Self.titleFromEntries(valid),
-                createdAt: valid.first?.timestamp ?? Date(),
-                updatedAt: valid.last?.timestamp ?? Date(),
-                entries: valid
+                title: Self.titleFromEntries(sanitized),
+                createdAt: sanitized.first?.timestamp ?? Date(),
+                updatedAt: sanitized.last?.timestamp ?? Date(),
+                entries: sanitized
             )
             sessions = [migrated]
             activeSessionID = migrated.id
-            entries = Array(valid.suffix(Self.initialVisibleCount))
+            entries = Array(sanitized.suffix(Self.initialVisibleCount))
             saveSessions()
         }
     }
@@ -322,32 +439,100 @@ final class AgentEngine {
     private func saveSessions() {
         let cutoff = Date().addingTimeInterval(-Self.retentionInterval)
         sessions.removeAll { $0.updatedAt < cutoff }
-        let snapshot = sessions
-        let url = Self.sessionsFileURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: url, options: .atomic)
-            }
-        }
+        Self.persistenceQueue.scheduleSave(sessions, to: Self.sessionsFileURL)
     }
 
     private func buildAPIMessages(from sessionEntries: [ChatEntry], workDir: String) -> [APIMessage] {
-        var messages: [APIMessage] = []
+        var systemMessages: [APIMessage] = []
         if !workDir.isEmpty {
             let systemPrompt = loadSystemPrompt(workDir: workDir)
-            messages.append(APIMessage(role: "system", content: systemPrompt, toolCalls: nil, toolCallId: nil))
+            systemMessages.append(APIMessage(role: "system", content: systemPrompt, toolCalls: nil, toolCallId: nil))
         }
+
+        struct PendingTool {
+            let id: String
+            let name: String
+            let arguments: String
+            let output: String
+        }
+
+        var turnGroups: [[APIMessage]] = []
+        var currentGroup: [APIMessage] = []
+        var pendingTools: [PendingTool] = []
+
+        func flushPendingTools(followedByAssistant: Bool) {
+            guard !pendingTools.isEmpty else { return }
+            if !currentGroup.isEmpty {
+                let calls = pendingTools.map {
+                    ToolCall(
+                        id: $0.id,
+                        type: "function",
+                        function: .init(name: $0.name, arguments: $0.arguments)
+                    )
+                }
+                currentGroup.append(APIMessage(role: "assistant", content: nil, toolCalls: calls, toolCallId: nil))
+                for tool in pendingTools {
+                    let capped = tool.output.count > 8_000
+                        ? String(tool.output.prefix(8_000)) + "\n… [truncated historical tool output]"
+                        : tool.output
+                    currentGroup.append(APIMessage(role: "tool", content: capped, toolCalls: nil, toolCallId: tool.id))
+                }
+                if !followedByAssistant {
+                    currentGroup.append(APIMessage(role: "assistant", content: "(Interrupted.)", toolCalls: nil, toolCallId: nil))
+                }
+            }
+            pendingTools.removeAll()
+        }
+
         for entry in sessionEntries {
             switch entry.kind {
             case .user(let text):
-                messages.append(APIMessage(role: "user", content: text, toolCalls: nil, toolCallId: nil))
+                flushPendingTools(followedByAssistant: false)
+                if !currentGroup.isEmpty {
+                    turnGroups.append(currentGroup)
+                    currentGroup = []
+                }
+                currentGroup.append(APIMessage(role: "user", content: text, toolCalls: nil, toolCallId: nil))
             case .assistant(let text, _, _):
-                messages.append(APIMessage(role: "assistant", content: text, toolCalls: nil, toolCallId: nil))
-            case .tool, .status:
+                flushPendingTools(followedByAssistant: true)
+                currentGroup.append(APIMessage(role: "assistant", content: text, toolCalls: nil, toolCallId: nil))
+            case .tool(let name, let arguments, let output, let isRunning, _):
+                guard !isRunning else { break }
+                let callID = "call_" + entry.id.uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
+                pendingTools.append(PendingTool(id: String(callID), name: name, arguments: arguments, output: output))
+            case .status:
                 break
             }
         }
-        return messages
+        flushPendingTools(followedByAssistant: false)
+        if !currentGroup.isEmpty {
+            turnGroups.append(currentGroup)
+        }
+
+        func estimateBytes(_ msgs: [APIMessage]) -> Int {
+            msgs.reduce(0) { acc, m in
+                let contentBytes = m.content?.utf8.count ?? 0
+                let toolBytes = (m.toolCalls ?? []).reduce(0) {
+                    $0 + $1.function.name.utf8.count + $1.function.arguments.utf8.count + 64
+                }
+                return acc + contentBytes + toolBytes + 48
+            }
+        }
+
+        let sysBytes = estimateBytes(systemMessages)
+        var selectedGroups: [[APIMessage]] = []
+        var usedBytes = sysBytes
+        for (idx, group) in turnGroups.enumerated().reversed() {
+            let groupBytes = estimateBytes(group)
+            let isLatestTurn = idx == turnGroups.count - 1
+            if !isLatestTurn && (usedBytes + groupBytes > Self.maxHistoryPromptBytes) {
+                break
+            }
+            selectedGroups.append(group)
+            usedBytes += groupBytes
+        }
+
+        return systemMessages + selectedGroups.reversed().flatMap { $0 }
     }
 
     private func ensureActiveSession(for entry: ChatEntry) -> Int {
@@ -366,20 +551,32 @@ final class AgentEngine {
         return 0
     }
 
+    private static func sanitizedEntryForStorage(_ entry: ChatEntry) -> ChatEntry {
+        guard case .tool(let name, let arguments, let output, let isRunning, let duration) = entry.kind else {
+            return entry
+        }
+        let capped = capToolOutputForStorage(output)
+        guard capped != output else { return entry }
+        var copy = entry
+        copy.kind = .tool(name: name, arguments: arguments, output: capped, isRunning: isRunning, duration: duration)
+        return copy
+    }
+
     private func appendEntry(_ entry: ChatEntry, toSession sessionID: UUID? = nil, persist: Bool = true) {
+        let storedEntry = Self.sanitizedEntryForStorage(entry)
         let targetID = sessionID ?? activeSessionID
         if targetID == activeSessionID {
-            entries.append(entry)
+            entries.append(storedEntry)
         }
         if persist {
             let idx: Int
             if let targetID, let existingIdx = sessions.firstIndex(where: { $0.id == targetID }) {
                 idx = existingIdx
             } else {
-                idx = ensureActiveSession(for: entry)
+                idx = ensureActiveSession(for: storedEntry)
             }
-            sessions[idx].entries.append(entry)
-            sessions[idx].updatedAt = entry.timestamp
+            sessions[idx].entries.append(storedEntry)
+            sessions[idx].updatedAt = storedEntry.timestamp
             if sessions[idx].title == "New Chat" {
                 sessions[idx].title = Self.titleFromEntries(sessions[idx].entries)
             }
@@ -392,14 +589,26 @@ final class AgentEngine {
     }
 
     private func updateEntry(id: UUID, kind: ChatEntry.Kind, inSession sessionID: UUID? = nil) {
+        let storedKind: ChatEntry.Kind
+        if case .tool(let name, let arguments, let output, let isRunning, let duration) = kind {
+            storedKind = .tool(
+                name: name,
+                arguments: arguments,
+                output: Self.capToolOutputForStorage(output),
+                isRunning: isRunning,
+                duration: duration
+            )
+        } else {
+            storedKind = kind
+        }
         let targetID = sessionID ?? activeSessionID
         if targetID == activeSessionID, let idx = entries.firstIndex(where: { $0.id == id }) {
-            entries[idx].kind = kind
+            entries[idx].kind = storedKind
         }
         if let targetID,
            let sIdx = sessions.firstIndex(where: { $0.id == targetID }),
            let eIdx = sessions[sIdx].entries.firstIndex(where: { $0.id == id }) {
-            sessions[sIdx].entries[eIdx].kind = kind
+            sessions[sIdx].entries[eIdx].kind = storedKind
             sessions[sIdx].updatedAt = Date()
             saveSessions()
         }
@@ -517,8 +726,20 @@ final class AgentEngine {
         defer { isLoadingModels = false }
 
         guard let url = URL(string: "\(baseURL)/v1/models") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, response) = try await URLSession.shared.data(for: req)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let hint = http.statusCode == 401 ? " (check API Key in Settings)" : ""
+                throw NSError(domain: "MaakloeiGUI", code: http.statusCode, userInfo: [
+                    NSLocalizedDescriptionKey: "HTTP \(http.statusCode)\(hint)"
+                ])
+            }
             let decoded = try JSONDecoder().decode(ModelsResponse.self, from: data)
             let ids = decoded.data.map(\.id)
             models = ids
@@ -548,14 +769,33 @@ final class AgentEngine {
         let start = Date()
         let activeModel = selectedModel
         let activeDir = workDir
+        let activeAPIKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let endpoint = "\(baseURL)/v1/chat/completions"
 
         let task = Task { [weak self] in
             guard let self else { return }
             var totalUsage = Usage()
+            var activeToolMeta: (id: UUID, name: String, arguments: String, start: Date)?
 
             defer {
                 self.runStates.removeValue(forKey: sessionID)
+            }
+
+            @MainActor
+            func finalizeActiveTool(output: String) {
+                guard let meta = activeToolMeta else { return }
+                activeToolMeta = nil
+                self.updateEntry(
+                    id: meta.id,
+                    kind: .tool(
+                        name: meta.name,
+                        arguments: meta.arguments,
+                        output: output,
+                        isRunning: false,
+                        duration: Date().timeIntervalSince(meta.start)
+                    ),
+                    inSession: sessionID
+                )
             }
 
             do {
@@ -564,6 +804,7 @@ final class AgentEngine {
                     let (msg, usage) = try await Self.callLLM(
                         endpoint: endpoint,
                         model: activeModel,
+                        apiKey: activeAPIKey,
                         messages: messages
                     )
                     totalUsage.add(usage)
@@ -584,6 +825,7 @@ final class AgentEngine {
                         self.runStates[sessionID]?.activityPhase = .runningTool(tc.function.name)
                         let toolEntryID = UUID()
                         let toolStart = Date()
+                        activeToolMeta = (toolEntryID, tc.function.name, tc.function.arguments, toolStart)
                         self.appendEntry(
                             ChatEntry(
                                 id: toolEntryID,
@@ -598,15 +840,26 @@ final class AgentEngine {
                             toSession: sessionID
                         )
 
-                        let output = await Task.detached(priority: .userInitiated) {
-                            Self.execTool(workDir: activeDir, name: tc.function.name, rawArgs: tc.function.arguments)
-                        }.value
+                        let processBox = CancellableProcessBox()
+                        let output = await withTaskCancellationHandler {
+                            await Task.detached(priority: .userInitiated) {
+                                Self.execTool(
+                                    workDir: activeDir,
+                                    name: tc.function.name,
+                                    rawArgs: tc.function.arguments,
+                                    processBox: processBox
+                                )
+                            }.value
+                        } onCancel: {
+                            processBox.cancel()
+                        }
                         try Task.checkCancellation()
 
                         let duration = Date().timeIntervalSince(toolStart)
                         if output.hasPrefix("Error:") {
                             AppLogger.error("Tool \(tc.function.name) failed: \(output)")
                         }
+                        activeToolMeta = nil
                         self.updateEntry(
                             id: toolEntryID,
                             kind: .tool(
@@ -624,10 +877,13 @@ final class AgentEngine {
                     }
                 }
             } catch is CancellationError {
+                finalizeActiveTool(output: "Cancelled.")
                 self.appendEntry(ChatEntry(kind: .status("Cancelled.", isError: false)), toSession: sessionID, persist: false)
             } catch let urlErr as URLError where urlErr.code == .cancelled {
+                finalizeActiveTool(output: "Cancelled.")
                 self.appendEntry(ChatEntry(kind: .status("Cancelled.", isError: false)), toSession: sessionID, persist: false)
             } catch {
+                finalizeActiveTool(output: "Error: \(error.localizedDescription)")
                 AppLogger.error("Agent error: \(error.localizedDescription)")
                 self.appendEntry(ChatEntry(kind: .status("Error: \(error.localizedDescription)", isError: true)), toSession: sessionID, persist: false)
             }
@@ -665,6 +921,7 @@ final class AgentEngine {
     private static func callLLM(
         endpoint: String,
         model: String,
+        apiKey: String,
         messages: [APIMessage]
     ) async throws -> (APIMessage, Usage?) {
         guard let url = URL(string: endpoint) else {
@@ -684,7 +941,8 @@ final class AgentEngine {
         req.httpMethod = "POST"
         req.timeoutInterval = 600
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer local", forHTTPHeaderField: "Authorization")
+        let token = apiKey.isEmpty ? "local" : apiKey
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, response) = try await llmSession.data(for: req)
@@ -783,7 +1041,12 @@ final class AgentEngine {
         ]
     ]
 
-    nonisolated private static func execTool(workDir: String, name: String, rawArgs: String) -> String {
+    nonisolated private static func execTool(
+        workDir: String,
+        name: String,
+        rawArgs: String,
+        processBox: CancellableProcessBox
+    ) -> String {
         guard Self.isValidWorkDir(workDir) else {
             return SafePathError.invalidWorkDir.message
         }
@@ -871,17 +1134,21 @@ final class AgentEngine {
             case .failure(let err):
                 return err.message
             }
-            let fileValues = try? full.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+            let fileValues = try? full.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
             if fileValues?.isDirectory == true {
                 return "Error: '\(path)' is a directory, not a file. Call list_files with path=\"\(path)\" to see its contents."
             }
             guard fileValues?.isRegularFile == true else {
                 return "Error: file '\(path)' does not exist or is not a regular file. Call list_files to check available files."
             }
+            if let fileSize = fileValues?.fileSize, fileSize > 5 * 1024 * 1024 {
+                return "Error: file '\(path)' is too large (\(fileSize) bytes > 5 MB). Use grep to search specific lines instead."
+            }
             do {
                 let text = try String(contentsOf: full, encoding: .utf8)
                 let startLine = (args["start_line"] as? Int) ?? 0
                 let endLine = (args["end_line"] as? Int) ?? 0
+                let output: String
                 if startLine > 0 || endLine > 0 {
                     let lines = text.components(separatedBy: "\n")
                     let start = max(1, startLine)
@@ -889,9 +1156,16 @@ final class AgentEngine {
                     guard start <= lines.count else {
                         return "Error: start_line \(start) exceeds file length (\(lines.count) lines)"
                     }
-                    return "Lines \(start)-\(end) of \(lines.count):\n" + lines[(start - 1)...(end - 1)].joined(separator: "\n")
+                    output = "Lines \(start)-\(end) of \(lines.count):\n" + lines[(start - 1)...(end - 1)].joined(separator: "\n")
+                } else {
+                    output = text
                 }
-                return text
+                if output.count > Self.maxReadFileChars {
+                    let totalLines = text.components(separatedBy: "\n").count
+                    return String(output.prefix(Self.maxReadFileChars))
+                        + "\n… [truncated at \(Self.maxReadFileChars) chars (\(totalLines) total lines); pass start_line and end_line to read remaining sections]"
+                }
+                return output
             } catch {
                 return "Error: \(error.localizedDescription)"
             }
@@ -944,12 +1218,19 @@ final class AgentEngine {
         case "grep":
             guard let pattern = args["pattern"] as? String else { return "Error: missing pattern" }
             let rootURL = URL(fileURLWithPath: workDir).resolvingSymlinksInPath().standardizedFileURL
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/grep")
-            process.arguments = [
+            let arguments = [
                 "-rnEI",
                 "--exclude-dir=.git",
                 "--exclude-dir=node_modules",
+                "--exclude-dir=.build",
+                "--exclude-dir=build",
+                "--exclude-dir=dist",
+                "--exclude-dir=DerivedData",
+                "--exclude-dir=target",
+                "--exclude-dir=venv",
+                "--exclude-dir=.venv",
+                "--exclude-dir=__pycache__",
+                "--exclude-dir=Pods",
                 "--exclude=.git",
                 "--exclude=.env",
                 "--exclude=.env.*",
@@ -957,44 +1238,93 @@ final class AgentEngine {
                 pattern,
                 "."
             ]
-            process.currentDirectoryURL = rootURL
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            do {
-                try process.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                let out = String(data: data, encoding: .utf8) ?? ""
-                return out.isEmpty ? "No matches found" : out
-            } catch {
-                return "Error: \(error.localizedDescription)"
-            }
+            return Self.runBoundedProcess(
+                executableURL: URL(fileURLWithPath: "/usr/bin/grep"),
+                arguments: arguments,
+                currentDirectoryURL: rootURL,
+                maxBytes: Self.maxGrepOutputBytes,
+                emptyMessage: "No matches found",
+                truncationHint: "narrow your grep pattern",
+                processBox: processBox
+            )
 
         case "web_search":
             guard let toolURL = Self.resolveWebToolURL() else {
                 return "Error: web_tool binary not found. Please rebuild the app using gui/build.sh."
             }
-            let process = Process()
-            process.executableURL = toolURL
-            process.arguments = [rawArgs]
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            do {
-                try process.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                let out = String(data: data, encoding: .utf8) ?? ""
-                return out.isEmpty ? "No results found" : out
-            } catch {
-                return "Error: \(error.localizedDescription)"
-            }
+            return Self.runBoundedProcess(
+                executableURL: toolURL,
+                arguments: [rawArgs],
+                currentDirectoryURL: nil,
+                maxBytes: Self.maxGrepOutputBytes,
+                emptyMessage: "No results found",
+                truncationHint: "reduce max_results",
+                processBox: processBox
+            )
 
         default:
             return "Unknown tool"
+        }
+    }
+
+    nonisolated private static func runBoundedProcess(
+        executableURL: URL,
+        arguments: [String],
+        currentDirectoryURL: URL?,
+        maxBytes: Int,
+        emptyMessage: String,
+        truncationHint: String,
+        processBox: CancellableProcessBox
+    ) -> String {
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = arguments
+        if let currentDirectoryURL {
+            process.currentDirectoryURL = currentDirectoryURL
+        }
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        guard processBox.attach(process) else {
+            return "Cancelled."
+        }
+
+        do {
+            try process.run()
+            let readHandle = pipe.fileHandleForReading
+            var collected = Data()
+            var wasTruncated = false
+
+            while let chunk = try readHandle.read(upToCount: 8192), !chunk.isEmpty {
+                let remaining = maxBytes - collected.count
+                if chunk.count <= remaining {
+                    collected.append(chunk)
+                } else {
+                    if remaining > 0 {
+                        collected.append(chunk.prefix(remaining))
+                    }
+                    wasTruncated = true
+                    if process.isRunning {
+                        process.terminate()
+                    }
+                    break
+                }
+            }
+            try? readHandle.close()
+            process.waitUntilExit()
+
+            var out = String(decoding: collected, as: UTF8.self)
+            if wasTruncated {
+                if let lastNewline = out.lastIndex(of: "\n") {
+                    out = String(out[..<lastNewline])
+                }
+                out += "\n… [truncated at \(maxBytes) bytes; \(truncationHint)]"
+            }
+            return out.isEmpty ? emptyMessage : out
+        } catch {
+            return "Error: \(error.localizedDescription)"
         }
     }
 

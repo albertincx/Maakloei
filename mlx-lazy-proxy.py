@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import signal
 import socket
 import subprocess
@@ -28,10 +29,14 @@ PINNED_MODEL: str | None = None
 MLX_LM_SPEC = "mlx-lm>=0.31.1"
 SERVER_LOG_FILE = "/tmp/mlx-server.log"
 PROXY_LOG_FILE = "/tmp/mlx-proxy.log"
+MAX_LOG_BYTES = 4 * 1024 * 1024
+KEEP_LOG_BYTES = 2 * 1024 * 1024
 MAX_BODY_BYTES = 220_000  # ~50k токенов, защита от переполнения 18 GB Unified Memory
 KV_CACHE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB лимит KV-кэша
 HF_HUB_DIR = pathlib.Path(os.path.expanduser("~/.cache/huggingface/hub"))
 LAST_MODEL_FILE = pathlib.Path(os.path.expanduser("~/.cache/mlx-lazy-last-model"))
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$")
+MODELS_CACHE_TTL = 15.0
 
 proc = None
 loaded_model: str | None = None
@@ -40,9 +45,40 @@ last_req = 0.0
 active_requests = 0
 lock = threading.Lock()
 cleanup_lock = threading.Lock()
+cache_lock = threading.Lock()
+_models_cache_ts = 0.0
+_models_cache: list[tuple[str, float]] = []
+_dir_size_cache: dict[str, tuple[tuple[float, float], float]] = {}
 stop_event = threading.Event()
 http_server: http.server.ThreadingHTTPServer | None = None
 infer_sem = threading.Semaphore(1)  # очередь: не более 1 инференса на Metal одновременно
+
+
+def _is_valid_model_spec(model_spec: str) -> bool:
+    if not model_spec or "\x00" in model_spec or model_spec.startswith("-"):
+        return False
+    if PINNED_MODEL and model_spec == PINNED_MODEL:
+        return True
+    return bool(MODEL_ID_RE.match(model_spec))
+
+
+def _rotate_log_if_needed(path: str) -> None:
+    try:
+        size = os.path.getsize(path)
+        if size <= MAX_LOG_BYTES:
+            return
+        with open(path, "rb") as f:
+            f.seek(max(0, size - KEEP_LOG_BYTES))
+            tail = f.read()
+        nl = tail.find(b"\n")
+        if nl != -1:
+            tail = tail[nl + 1:]
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "wb") as f:
+            f.write(tail)
+        os.replace(tmp_path, path)
+    except OSError:
+        pass
 
 
 def dir_size_gb(path: pathlib.Path) -> float:
@@ -56,19 +92,53 @@ def dir_size_gb(path: pathlib.Path) -> float:
     return total / (1024 ** 3)
 
 
-def list_local_models() -> list[tuple[str, float]]:
-    models = []
+def list_local_models(force_refresh: bool = False) -> list[tuple[str, float]]:
+    global _models_cache_ts, _models_cache
+    now = time.monotonic()
+    with cache_lock:
+        if not force_refresh and _models_cache and (now - _models_cache_ts < MODELS_CACHE_TTL):
+            return list(_models_cache)
+
+    models: list[tuple[str, float]] = []
     if not HF_HUB_DIR.exists():
+        with cache_lock:
+            _models_cache = []
+            _models_cache_ts = now
         return models
+
+    live_keys: set[str] = set()
     for d in sorted(HF_HUB_DIR.glob("models--*")):
         snaps = d / "snapshots"
-        if not snaps.exists() or not any(snaps.iterdir()):
+        try:
+            if not snaps.exists() or not any(snaps.iterdir()):
+                continue
+            d_mtime = d.stat().st_mtime
+            snaps_mtime = snaps.stat().st_mtime
+        except OSError:
             continue
         parts = d.name[len("models--"):].split("--", 1)
         if len(parts) == 2:
             repo_id = f"{parts[0]}/{parts[1]}"
-            models.append((repo_id, dir_size_gb(d)))
-    return models
+            cache_key = str(d)
+            live_keys.add(cache_key)
+            stamp = (d_mtime, snaps_mtime)
+            with cache_lock:
+                cached = _dir_size_cache.get(cache_key)
+            if not force_refresh and cached is not None and cached[0] == stamp:
+                size_gb = cached[1]
+            else:
+                size_gb = dir_size_gb(d)
+                with cache_lock:
+                    _dir_size_cache[cache_key] = (stamp, size_gb)
+            models.append((repo_id, size_gb))
+
+    with cache_lock:
+        for stale_key in list(_dir_size_cache.keys()):
+            if stale_key not in live_keys:
+                _dir_size_cache.pop(stale_key, None)
+        _models_cache = models
+        _models_cache_ts = time.monotonic()
+    return list(models)
 
 
 def download_model(repo_id: str) -> bool:
@@ -115,7 +185,7 @@ def kill_proc_group(p: subprocess.Popen | None, wait_timeout: float = 5.0) -> No
     except subprocess.TimeoutExpired:
         try:
             os.killpg(pgid, signal.SIGKILL)
-            p.wait(timeout=2.0)
+            p.wait(timeout=1.0)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
@@ -126,7 +196,7 @@ def cleanup(reason: str | None = None, force: bool = False) -> None:
     with cleanup_lock:
         if reason:
             log_proxy(reason)
-        timeout = 0.0 if force else 3.0
+        timeout = 0.0 if force else 2.0
         kill_proc_group(dl_proc, wait_timeout=timeout)
         dl_proc = None
         kill_proc_group(proc, wait_timeout=timeout)
@@ -217,6 +287,7 @@ def log_proxy(msg: str) -> None:
     try:
         with open(PROXY_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
+        _rotate_log_if_needed(PROXY_LOG_FILE)
     except OSError:
         pass
 
@@ -269,6 +340,7 @@ def _find_local_mlx_python() -> str | None:
 
 
 def _spawn_mlx_server(target_model: str, offline: bool, local_python: str | None = None) -> tuple[subprocess.Popen, int]:
+    _rotate_log_if_needed(SERVER_LOG_FILE)
     try:
         offset = os.path.getsize(SERVER_LOG_FILE)
     except OSError:
@@ -400,13 +472,17 @@ def unload_backend(reason: str = "Manual unload via Web GUI") -> tuple[bool, str
         return True, "Model unloaded"
 
 
-def get_status_payload() -> dict:
+def get_status_payload(force_refresh: bool = False) -> dict:
+    global proc, loaded_model
     with lock:
-        running = proc is not None and proc.poll() is None
+        if proc is not None and proc.poll() is not None:
+            proc = None
+            loaded_model = None
+        running = proc is not None
         cur_model = loaded_model if running else None
         cur_active = active_requests
         idle_sec = round(max(0.0, time.time() - last_req), 1) if (running and last_req > 0) else 0.0
-    models = [{"id": repo_id, "size_gb": round(size_gb, 2)} for repo_id, size_gb in list_local_models()]
+    models = [{"id": repo_id, "size_gb": round(size_gb, 2)} for repo_id, size_gb in list_local_models(force_refresh=force_refresh)]
     return {
         "backend_running": running,
         "loaded_model": cur_model,
@@ -939,6 +1015,8 @@ WEB_GUI_HTML = r"""<!doctype html>
 
   <script>
     const STORAGE_KEY = "maakloei_web_state_v1";
+    const SESSION_API_KEY = "maakloei_web_apikey_v1";
+    const MAX_STORED_MESSAGES = 100;
     const els = {
       statusDot: document.getElementById("statusDot"),
       statusText: document.getElementById("statusText"),
@@ -983,10 +1061,25 @@ WEB_GUI_HTML = r"""<!doctype html>
     let lastLogsData = { server: "", proxy: "", server_path: "", proxy_path: "" };
 
     function loadState() {
+      let migratedApiKey = false;
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) Object.assign(state, JSON.parse(raw));
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") {
+            if (parsed.apiKey && !sessionStorage.getItem(SESSION_API_KEY)) {
+              sessionStorage.setItem(SESSION_API_KEY, String(parsed.apiKey));
+              migratedApiKey = true;
+            }
+            delete parsed.apiKey;
+            Object.assign(state, parsed);
+          }
+        }
       } catch {}
+      try {
+        state.apiKey = sessionStorage.getItem(SESSION_API_KEY) || "";
+      } catch {}
+      if (migratedApiKey) saveState();
       els.systemPrompt.value = state.systemPrompt || "";
       els.temperature.value = String(state.temperature ?? 0.7);
       els.maxTokens.value = String(state.maxTokens ?? 2048);
@@ -995,8 +1088,30 @@ WEB_GUI_HTML = r"""<!doctype html>
 
     function saveState() {
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        if (state.apiKey) sessionStorage.setItem(SESSION_API_KEY, state.apiKey);
+        else sessionStorage.removeItem(SESSION_API_KEY);
       } catch {}
+      let msgs = Array.isArray(state.messages) ? state.messages.slice(-MAX_STORED_MESSAGES) : [];
+      while (true) {
+        try {
+          const persisted = {
+            messages: msgs,
+            model: state.model,
+            systemPrompt: state.systemPrompt,
+            temperature: state.temperature,
+            maxTokens: state.maxTokens,
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
+          break;
+        } catch {
+          if (msgs.length <= 1) break;
+          msgs = msgs.slice(Math.ceil(msgs.length / 2));
+        }
+      }
+    }
+
+    function isNearBottom(el, threshold = 64) {
+      return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
     }
 
     function showError(msg) {
@@ -1028,11 +1143,11 @@ WEB_GUI_HTML = r"""<!doctype html>
 
     function renderMarkdown(text) {
       const codeBlocks = [];
-      let safe = escapeHtml(text || "");
+      let safe = escapeHtml(String(text || "").replace(/\u0000/g, ""));
       safe = safe.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
         const idx = codeBlocks.length;
         codeBlocks.push({ lang: lang || "code", code });
-        return `@@CODEBLOCK_${idx}@@`;
+        return `\n\n\u0000CODEBLOCK_${idx}\u0000\n\n`;
       });
 
       safe = safe.replace(/`([^`\n]+)`/g, "<code>$1</code>");
@@ -1041,16 +1156,17 @@ WEB_GUI_HTML = r"""<!doctype html>
       safe = safe.replace(/(^|\n)## ([^\n]+)/g, "$1<h2>$2</h2>");
       safe = safe.replace(/(^|\n)# ([^\n]+)/g, "$1<h1>$2</h1>");
 
-      const paragraphs = safe.split(/\n{2,}/).map((block) => {
-        if (block.startsWith("@@CODEBLOCK_") || /^<h[1-3]>/.test(block)) {
+      const paragraphs = safe.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean).map((block) => {
+        if (block.startsWith("\u0000CODEBLOCK_") || /^<h[1-3]>/.test(block)) {
           return block;
         }
         return "<p>" + block.replace(/\n/g, "<br />") + "</p>";
       });
       let html = paragraphs.join("");
 
-      html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => {
+      html = html.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (match, idx) => {
         const b = codeBlocks[Number(idx)];
+        if (!b) return match;
         return (
           `<div class="code-wrap">` +
             `<div class="code-head"><span>${b.lang}</span><button type="button" data-copy-idx="${idx}">Copy</button></div>` +
@@ -1100,7 +1216,7 @@ WEB_GUI_HTML = r"""<!doctype html>
       if (role === "user") {
         bubble.textContent = content;
       } else {
-        bubble.innerHTML = renderAssistantContent(content, reasoning);
+        updateAssistantBubble(bubble, content, reasoning);
       }
 
       wrap.appendChild(metaEl);
@@ -1110,15 +1226,46 @@ WEB_GUI_HTML = r"""<!doctype html>
       return bubble;
     }
 
-    function renderAssistantContent(content, reasoning) {
-      let html = "";
-      if (reasoning && reasoning.trim()) {
-        html += `<details class="thinking"><summary>Thinking</summary><div class="thinking-body">${escapeHtml(reasoning.trim())}</div></details>`;
+    function updateAssistantBubble(bubble, content, reasoning) {
+      let thinkingSlot = bubble.querySelector(":scope > .thinking-slot");
+      let answerSlot = bubble.querySelector(":scope > .answer-slot");
+      if (!thinkingSlot || !answerSlot) {
+        bubble.textContent = "";
+        thinkingSlot = document.createElement("div");
+        thinkingSlot.className = "thinking-slot";
+        answerSlot = document.createElement("div");
+        answerSlot.className = "answer-slot";
+        bubble.appendChild(thinkingSlot);
+        bubble.appendChild(answerSlot);
       }
+
+      const trimmedReasoning = (reasoning || "").trim();
+      if (trimmedReasoning) {
+        let details = thinkingSlot.querySelector("details.thinking");
+        if (!details) {
+          details = document.createElement("details");
+          details.className = "thinking";
+          const summary = document.createElement("summary");
+          summary.textContent = "Thinking";
+          const body = document.createElement("div");
+          body.className = "thinking-body";
+          details.appendChild(summary);
+          details.appendChild(body);
+          thinkingSlot.appendChild(details);
+        }
+        const bodyEl = details.querySelector(".thinking-body");
+        if (bodyEl) bodyEl.textContent = trimmedReasoning;
+      } else if (thinkingSlot.firstChild) {
+        thinkingSlot.textContent = "";
+      }
+
       if (content) {
-        html += renderMarkdown(content);
+        answerSlot.innerHTML = renderMarkdown(content);
+      } else if (!trimmedReasoning) {
+        answerSlot.textContent = "…";
+      } else {
+        answerSlot.textContent = "";
       }
-      return html || "…";
     }
 
     async function refreshLogs() {
@@ -1168,9 +1315,10 @@ WEB_GUI_HTML = r"""<!doctype html>
       }
     });
 
-    async function refreshStatus() {
+    async function refreshStatus(forceRefresh = false) {
       try {
-        const res = await fetch("/api/status", { headers: authHeaders() });
+        const url = forceRefresh ? "/api/status?refresh=1" : "/api/status";
+        const res = await fetch(url, { headers: authHeaders() });
         if (res.status === 401) {
           els.statusDot.className = "dot err";
           els.statusText.textContent = "API key required";
@@ -1287,12 +1435,22 @@ WEB_GUI_HTML = r"""<!doctype html>
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buffer = "";
+          let rafId = 0;
+          const flushRender = () => {
+            rafId = 0;
+            const stickToBottom = isNearBottom(els.chatLog);
+            updateAssistantBubble(bubble, assistantMsg.content, assistantMsg.reasoning);
+            if (stickToBottom) {
+              els.chatLog.scrollTop = els.chatLog.scrollHeight;
+            }
+          };
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split("\n");
             buffer = lines.pop() || "";
+            let dirty = false;
             for (const rawLine of lines) {
               const line = rawLine.trim();
               if (!line.startsWith("data:")) continue;
@@ -1306,24 +1464,28 @@ WEB_GUI_HTML = r"""<!doctype html>
                 if (deltaContent || deltaReasoning) {
                   if (deltaContent) assistantMsg.content += deltaContent;
                   if (deltaReasoning) assistantMsg.reasoning += deltaReasoning;
-                  bubble.innerHTML = renderAssistantContent(assistantMsg.content, assistantMsg.reasoning);
-                  els.chatLog.scrollTop = els.chatLog.scrollHeight;
+                  dirty = true;
                 }
               } catch {}
             }
+            if (dirty && !rafId) {
+              rafId = requestAnimationFrame(flushRender);
+            }
           }
+          if (rafId) cancelAnimationFrame(rafId);
+          flushRender();
         } else {
           const data = await res.json();
           const msgObj = data.choices?.[0]?.message || {};
           assistantMsg.content = msgObj.content || "";
           assistantMsg.reasoning = msgObj.reasoning_content || msgObj.reasoning || "";
-          bubble.innerHTML = renderAssistantContent(assistantMsg.content, assistantMsg.reasoning);
+          updateAssistantBubble(bubble, assistantMsg.content, assistantMsg.reasoning);
         }
 
         if (!assistantMsg.content && !assistantMsg.reasoning) {
           assistantMsg.isError = true;
           assistantMsg.content = "_(empty response — check Logs)_";
-          bubble.innerHTML = renderMarkdown(assistantMsg.content);
+          updateAssistantBubble(bubble, assistantMsg.content, "");
         }
 
         const sec = ((performance.now() - t0) / 1000).toFixed(1);
@@ -1343,7 +1505,7 @@ WEB_GUI_HTML = r"""<!doctype html>
             assistantMsg.content = `Error: ${err.message || err}`;
           }
         }
-        bubble.innerHTML = renderMarkdown(assistantMsg.content);
+        updateAssistantBubble(bubble, assistantMsg.content, assistantMsg.reasoning);
       } finally {
         isGenerating = false;
         abortCtrl = null;
@@ -1385,7 +1547,7 @@ WEB_GUI_HTML = r"""<!doctype html>
       saveState();
     });
 
-    els.refreshBtn.addEventListener("click", refreshStatus);
+    els.refreshBtn.addEventListener("click", () => refreshStatus(true));
 
     els.unloadBtn.addEventListener("click", async () => {
       try {
@@ -1512,9 +1674,60 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             },
         )
 
+    def _read_request_body(self) -> tuple[bytes | None, bool]:
+        transfer_enc = self.headers.get("Transfer-Encoding", "").lower()
+        if "chunked" in transfer_enc:
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                while True:
+                    line = self.rfile.readline(65536)
+                    if not line:
+                        break
+                    size_str = line.split(b";", 1)[0].strip()
+                    if not size_str:
+                        continue
+                    chunk_len = int(size_str, 16)
+                    if chunk_len < 0:
+                        self.send_error(400, "Invalid chunk size")
+                        return None, False
+                    if chunk_len == 0:
+                        while True:
+                            trailer = self.rfile.readline(65536)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    total += chunk_len
+                    if total > MAX_BODY_BYTES:
+                        msg = f"Context too large ({total} bytes > {MAX_BODY_BYTES}). Run /compact or start a new session."
+                        log_proxy(f"Rejected {self.command} {self.path}: {msg}")
+                        self.send_error(413, msg)
+                        return None, False
+                    chunks.append(self.rfile.read(chunk_len))
+                    self.rfile.read(2)
+            except ValueError:
+                self.send_error(400, "Invalid chunked encoding")
+                return None, False
+            return b"".join(chunks), True
+
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return None, True
+        raw_len_stripped = raw_len.strip()
+        if not raw_len_stripped.isdigit():
+            self.send_error(400, "Invalid Content-Length")
+            return None, False
+        length = int(raw_len_stripped)
+        if length > MAX_BODY_BYTES:
+            msg = f"Context too large ({length} bytes > {MAX_BODY_BYTES}). Run /compact or start a new session."
+            log_proxy(f"Rejected {self.command} {self.path}: {msg}")
+            self.send_error(413, msg)
+            return None, False
+        return (self.rfile.read(length) if length else b""), True
+
     def handle_req(self) -> None:
         global last_req, active_requests
-        path_only = self.path.split("?", 1)[0]
+        path_only, _, query_str = self.path.partition("?")
 
         if ENABLE_GUI and self.command == "GET" and path_only in ("/", "/index.html"):
             self._send_html(200, WEB_GUI_HTML)
@@ -1523,7 +1736,8 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         if ENABLE_GUI and path_only == "/api/status" and self.command == "GET":
             if not self._check_auth():
                 return
-            self._send_json(200, get_status_payload())
+            force_refresh = "refresh=1" in query_str
+            self._send_json(200, get_status_payload(force_refresh=force_refresh))
             return
 
         if ENABLE_GUI and path_only == "/api/unload" and self.command == "POST":
@@ -1557,16 +1771,11 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             self._handle_list_models()
             return
 
-        raw_len = self.headers.get("Content-Length", "0")
-        length = int(raw_len) if raw_len.isdigit() else 0
-        if length > MAX_BODY_BYTES:
-            msg = f"Context too large ({length} bytes > {MAX_BODY_BYTES}). Run /compact or start a new session."
-            log_proxy(f"Rejected {self.command} {self.path}: {msg}")
-            self.send_error(413, msg)
+        body, ok = self._read_request_body()
+        if not ok:
             return
-        body = self.rfile.read(length) if length else None
 
-        drop_headers = {"host", "content-length"}
+        drop_headers = {"host", "content-length", "transfer-encoding"}
         if API_KEY:
             drop_headers.add("authorization")
         headers = {k: v for k, v in self.headers.items() if k.lower() not in drop_headers}
@@ -1587,9 +1796,13 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             headers["Content-Length"] = str(len(body))
 
         if not target_model:
-            target_model = loaded_model
+            with lock:
+                target_model = loaded_model
         if not target_model:
             self.send_error(400, "No model specified in request")
+            return
+        if not _is_valid_model_spec(target_model):
+            self.send_error(400, "Invalid model identifier")
             return
 
         req = urllib.request.Request(

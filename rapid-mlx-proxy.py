@@ -135,9 +135,48 @@ def make_handler(upstream_url: str, max_tool_chars: int, max_msg_chars: int, tim
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[proxy] {self.address_string()} {fmt % args}\n")
 
-        def _forward(self) -> None:
+        def _read_body(self) -> bytes | None:
+            transfer_enc = self.headers.get("Transfer-Encoding", "").lower()
+            if "chunked" in transfer_enc:
+                chunks: list[bytes] = []
+                while True:
+                    line = self.rfile.readline(65536)
+                    if not line:
+                        break
+                    size_str = line.split(b";", 1)[0].strip()
+                    if not size_str:
+                        continue
+                    chunk_len = int(size_str, 16)
+                    if chunk_len == 0:
+                        # Consume trailing CRLF / trailers
+                        while True:
+                            trailer = self.rfile.readline(65536)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    chunks.append(self.rfile.read(chunk_len))
+                    self.rfile.read(2)  # trailing CRLF
+                return b"".join(chunks)
+
             raw_len = self.headers.get("Content-Length")
-            body = self.rfile.read(int(raw_len)) if raw_len and raw_len.isdigit() else None
+            if raw_len:
+                length = int(raw_len.strip())
+                if length > 0:
+                    return self.rfile.read(length)
+                return b""
+            return None
+
+        def _forward(self) -> None:
+            try:
+                body = self._read_body()
+            except ValueError as exc:
+                err = json.dumps({"error": {"message": f"Invalid request framing: {exc}"}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
 
             content_type = self.headers.get("Content-Type", "").lower()
             if body and "application/json" in content_type:
@@ -166,6 +205,7 @@ def make_handler(upstream_url: str, max_tool_chars: int, max_msg_chars: int, tim
                 else http.client.HTTPConnection
             )
             conn = conn_cls(upstream_host, upstream_port, timeout=timeout)
+            headers_sent = False
             try:
                 conn.request(self.command, target_path, body=body, headers=headers)
                 resp = conn.getresponse()
@@ -185,6 +225,7 @@ def make_handler(upstream_url: str, max_tool_chars: int, max_msg_chars: int, tim
                 else:
                     self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("Connection", "close")
+                headers_sent = True
                 self.end_headers()
 
                 while True:
@@ -202,15 +243,18 @@ def make_handler(upstream_url: str, max_tool_chars: int, max_msg_chars: int, tim
                 if is_chunked:
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
-            except BrokenPipeError:
+            except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as exc:
-                err = json.dumps({"error": {"message": f"Proxy upstream error: {exc}"}}).encode("utf-8")
-                self.send_response(502)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                self.wfile.write(err)
+                if not headers_sent:
+                    err = json.dumps({"error": {"message": f"Proxy upstream error: {exc}"}}).encode("utf-8")
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                else:
+                    sys.stderr.write(f"[proxy] stream interrupted after headers: {exc}\n")
             finally:
                 conn.close()
 

@@ -4,8 +4,20 @@ import SwiftUI
 struct MarkdownView: View {
     let text: String
 
-    private enum Block: Identifiable {
-        case prose(id: Int, String)
+    fileprivate enum ProseSegment: Identifiable {
+        case heading(id: Int, level: Int, attributed: AttributedString)
+        case paragraph(id: Int, attributed: AttributedString)
+
+        var id: Int {
+            switch self {
+            case .heading(let id, _, _): return id
+            case .paragraph(let id, _): return id
+            }
+        }
+    }
+
+    fileprivate enum Block: Identifiable {
+        case prose(id: Int, [ProseSegment])
         case code(id: Int, language: String, content: String)
 
         var id: Int {
@@ -16,7 +28,30 @@ struct MarkdownView: View {
         }
     }
 
+    private final class CachedBlocks {
+        let blocks: [Block]
+        init(_ blocks: [Block]) { self.blocks = blocks }
+    }
+
+    private static let cache: NSCache<NSString, CachedBlocks> = {
+        let c = NSCache<NSString, CachedBlocks>()
+        c.countLimit = 256
+        return c
+    }()
+
     private var blocks: [Block] {
+        let key = text as NSString
+        if let cached = Self.cache.object(forKey: key) {
+            return cached.blocks
+        }
+        let parsed = Self.parseBlocks(text)
+        if text.utf8.count <= 131_072 {
+            Self.cache.setObject(CachedBlocks(parsed), forKey: key)
+        }
+        return parsed
+    }
+
+    private static func parseBlocks(_ text: String) -> [Block] {
         var result: [Block] = []
         let lines = text.components(separatedBy: "\n")
         var inCode = false
@@ -27,7 +62,7 @@ struct MarkdownView: View {
         func flushProse() {
             let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
-                result.append(.prose(id: nextID, joined))
+                result.append(.prose(id: nextID, parseProseSegments(joined)))
                 nextID += 1
             }
             buffer.removeAll()
@@ -61,45 +96,25 @@ struct MarkdownView: View {
         return result
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks) { block in
-                switch block {
-                case .prose(_, let content):
-                    ProseMarkdownView(content: content)
-                case .code(_, let lang, let code):
-                    CodeBlockView(language: lang, code: code)
-                }
-            }
-        }
-        .textSelection(.enabled)
-    }
-}
-
-private struct ProseMarkdownView: View {
-    let content: String
-
-    private enum Segment: Identifiable {
-        case heading(id: Int, level: Int, text: String)
-        case paragraph(id: Int, text: String)
-
-        var id: Int {
-            switch self {
-            case .heading(let id, _, _): return id
-            case .paragraph(let id, _): return id
-            }
-        }
-    }
-
-    private var segments: [Segment] {
-        var result: [Segment] = []
+    private static func parseProseSegments(_ content: String) -> [ProseSegment] {
+        var result: [ProseSegment] = []
         var buf: [String] = []
         var nextID = 0
+
+        func makeInline(_ raw: String) -> AttributedString {
+            if let attr = try? AttributedString(
+                markdown: raw,
+                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+            ) {
+                return attr
+            }
+            return AttributedString(raw)
+        }
 
         func flush() {
             let joined = buf.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
-                result.append(.paragraph(id: nextID, text: joined))
+                result.append(.paragraph(id: nextID, attributed: makeInline(joined)))
                 nextID += 1
             }
             buf.removeAll()
@@ -108,15 +123,15 @@ private struct ProseMarkdownView: View {
         for line in content.components(separatedBy: "\n") {
             if line.hasPrefix("### ") {
                 flush()
-                result.append(.heading(id: nextID, level: 3, text: String(line.dropFirst(4))))
+                result.append(.heading(id: nextID, level: 3, attributed: makeInline(String(line.dropFirst(4)))))
                 nextID += 1
             } else if line.hasPrefix("## ") {
                 flush()
-                result.append(.heading(id: nextID, level: 2, text: String(line.dropFirst(3))))
+                result.append(.heading(id: nextID, level: 2, attributed: makeInline(String(line.dropFirst(3)))))
                 nextID += 1
             } else if line.hasPrefix("# ") {
                 flush()
-                result.append(.heading(id: nextID, level: 1, text: String(line.dropFirst(2))))
+                result.append(.heading(id: nextID, level: 1, attributed: makeInline(String(line.dropFirst(2)))))
                 nextID += 1
             } else {
                 buf.append(line)
@@ -127,29 +142,37 @@ private struct ProseMarkdownView: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(blocks) { block in
+                switch block {
+                case .prose(_, let segments):
+                    ProseMarkdownView(segments: segments)
+                case .code(_, let lang, let code):
+                    CodeBlockView(language: lang, code: code)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+}
+
+private struct ProseMarkdownView: View {
+    let segments: [MarkdownView.ProseSegment]
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(segments) { seg in
                 switch seg {
-                case .heading(_, let level, let text):
-                    inlineText(text)
+                case .heading(_, let level, let attr):
+                    Text(attr)
                         .font(level == 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
                         .padding(.top, 4)
-                case .paragraph(_, let text):
-                    inlineText(text)
+                case .paragraph(_, let attr):
+                    Text(attr)
                         .font(.body)
                 }
             }
         }
-    }
-
-    private func inlineText(_ raw: String) -> Text {
-        if let attr = try? AttributedString(
-            markdown: raw,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attr)
-        }
-        return Text(raw)
     }
 }
 

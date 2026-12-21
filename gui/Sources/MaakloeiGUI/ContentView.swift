@@ -6,12 +6,15 @@ struct ContentView: View {
     @Bindable var proxyManager: ProxyServerManager
     @State private var showChatsSidebar: Bool = false
     @State private var showServerLogs: Bool = false
-    @State private var showConnectPopover: Bool = false
+    @AppStorage("maakloei.hideWelcomeMessage") private var hideWelcomeMessage: Bool = false
+    @State private var showWelcomeSheet: Bool = false
+    @State private var showSettings: Bool = false
     @State private var connectURL: String = ""
     @State private var rapidModels: [RapidMLXModel] = []
     @State private var isFetchingRapidModels: Bool = false
     @State private var rapidModelsError: String?
     @State private var copiedRapidModel: String?
+    @State private var copiedProxyCmd: Bool = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -40,9 +43,20 @@ struct ContentView: View {
         .sheet(isPresented: $showServerLogs) {
             ServerLogsSheet()
         }
+        .sheet(isPresented: $showSettings) {
+            settingsSheet
+        }
+        .sheet(isPresented: $showWelcomeSheet) {
+            WelcomeSheet(hideWelcomeMessage: $hideWelcomeMessage)
+        }
+        .onAppear {
+            if !hideWelcomeMessage {
+                showWelcomeSheet = true
+            }
+        }
         .task {
             if proxyManager.autoStart && !proxyManager.state.isRunningOrStarting {
-                proxyManager.start(baseURL: engine.baseURL) {
+                proxyManager.start(baseURL: engine.baseURL, apiKey: engine.apiKey) {
                     await engine.fetchModels()
                 }
             } else {
@@ -195,7 +209,7 @@ struct ContentView: View {
 
             Spacer()
 
-            serverControl
+            settingsButton
 
             HStack(spacing: 6) {
                 if engine.models.isEmpty {
@@ -233,156 +247,204 @@ struct ContentView: View {
         .background(.bar)
     }
 
-    private var serverControl: some View {
-        HStack(spacing: 10) {
-            Toggle("Run server on Start this app", isOn: $proxyManager.autoStart)
-                .toggleStyle(.checkbox)
-                .controlSize(.small)
-                .font(.caption)
-                .lineLimit(1)
-
-            Toggle("Full offline", isOn: $proxyManager.fullOffline)
-                .toggleStyle(.checkbox)
-                .controlSize(.small)
-                .font(.caption)
-                .lineLimit(1)
-                .help("Prevent uv (PyPI) and Hugging Face Hub network requests. Restart server to apply.")
-
+    private var settingsButton: some View {
+        Button {
+            connectURL = engine.baseURL
+            showSettings = true
+        } label: {
             HStack(spacing: 6) {
                 Circle()
                     .fill(serverStatusColor)
                     .frame(width: 8, height: 8)
-                Button {
-                    proxyManager.toggle(baseURL: engine.baseURL) {
-                        await engine.fetchModels()
-                    }
-                } label: {
-                    Label(
-                        proxyManager.state.isRunningOrStarting ? "Stop Server" : "Start Server",
-                        systemImage: proxyManager.state.isRunningOrStarting ? "stop.fill" : "play.fill"
-                    )
-                }
-                .help(serverStatusHelp)
+                Label("Settings", systemImage: "gearshape")
+                    .lineLimit(1)
+            }
+        }
+        .help("Server & connection settings (\(serverStatusHelp))")
+    }
 
-                Button {
-                    connectURL = engine.baseURL
-                    showConnectPopover = true
-                } label: {
-                    Label("Connect", systemImage: "link")
+    private var settingsSheet: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Settings")
+                    .font(.headline)
+                Spacer()
+                Button("Done") {
+                    showSettings = false
                 }
-                .help("Connect to an existing MLX proxy server")
-                .popover(isPresented: $showConnectPopover, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Connect to Server")
-                            .font(.headline)
+                .keyboardShortcut(.escape, modifiers: [])
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Local Server")
+                        .font(.subheadline.weight(.semibold))
+
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(serverStatusColor)
+                            .frame(width: 8, height: 8)
+                        Text(serverStatusHelp)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            proxyManager.toggle(baseURL: engine.baseURL, apiKey: engine.apiKey) {
+                                await engine.fetchModels()
+                            }
+                        } label: {
+                            Label(
+                                proxyManager.state.isRunningOrStarting ? "Stop Server" : "Start Server",
+                                systemImage: proxyManager.state.isRunningOrStarting ? "stop.fill" : "play.fill"
+                            )
+                        }
+                        Button {
+                            showSettings = false
+                            DispatchQueue.main.async {
+                                showServerLogs = true
+                            }
+                        } label: {
+                            Label("Logs", systemImage: "doc.text.magnifyingglass")
+                        }
+                        .help("Show server logs")
+                    }
+
+                    Toggle("Run server on Start this app", isOn: $proxyManager.autoStart)
+                        .toggleStyle(.checkbox)
+
+                    Toggle("Full offline", isOn: $proxyManager.fullOffline)
+                        .toggleStyle(.checkbox)
+                        .help("Prevent uv (PyPI) and Hugging Face Hub network requests. Restart server to apply.")
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Connect to Server")
+                        .font(.subheadline.weight(.semibold))
+
+                    HStack(spacing: 8) {
                         TextField("http://127.0.0.1:8082", text: $connectURL)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 260)
                             .onSubmit {
                                 connectToServer()
                             }
-                        HStack(spacing: 4) {
-                            Text("Fast server for MacBook:")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Link("rapidmlx.com", destination: URL(string: "https://rapidmlx.com")!)
-                                .font(.caption)
+                        Button("Connect") {
+                            connectToServer()
                         }
-
-                        Divider()
-
-                        HStack {
-                            Button {
-                                fetchRapidMLXModels()
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if isFetchingRapidModels {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                    }
-                                    Text("fetch 'rapid-mlx ls' models")
-                                }
-                            }
-                            .disabled(isFetchingRapidModels)
-                            Spacer()
-                        }
-
-                        if let rapidModelsError {
-                            Text(rapidModelsError)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .textSelection(.enabled)
-                        }
-
-                        if !rapidModels.isEmpty {
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(rapidModels) { model in
-                                        let isCopied = copiedRapidModel == model.target
-                                        HStack(spacing: 8) {
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text(model.target)
-                                                    .font(.system(.caption, design: .monospaced))
-                                                    .lineLimit(1)
-                                                    .truncationMode(.middle)
-                                                if !model.size.isEmpty {
-                                                    Text(model.size)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            Spacer()
-                                            Button {
-                                                let cmd = "rapid-mlx serve \(model.target)"
-                                                NSPasteboard.general.clearContents()
-                                                NSPasteboard.general.setString(cmd, forType: .string)
-                                                copiedRapidModel = model.target
-                                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                                    if copiedRapidModel == model.target {
-                                                        copiedRapidModel = nil
-                                                    }
-                                                }
-                                            } label: {
-                                                Label(
-                                                    isCopied ? "Copied" : "Copy serve",
-                                                    systemImage: isCopied ? "checkmark" : "doc.on.doc"
-                                                )
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                            .help("Copy: rapid-mlx serve \(model.target)")
-                                        }
-                                    }
-                                }
-                            }
-                            .frame(height: min(CGFloat(rapidModels.count) * 38 + 8, 200))
-                        }
-
-                        HStack {
-                            Spacer()
-                            Button("Cancel") {
-                                showConnectPopover = false
-                            }
-                            Button("Connect") {
-                                connectToServer()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(connectURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(connectURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .frame(minWidth: 320, maxWidth: 460)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(14)
-                }
 
-                Button {
-                    showServerLogs = true
-                } label: {
-                    Image(systemName: "doc.text.magnifyingglass")
+                    SecureField("API Key (optional)", text: $engine.apiKey)
+                        .textFieldStyle(.roundedBorder)
+
+                    HStack(spacing: 4) {
+                        Text("Fast server for MacBook:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Link("rapidmlx.com", destination: URL(string: "https://rapidmlx.com")!)
+                            .font(.caption)
+                    }
+
+                    HStack {
+                        Button {
+                            runRapidMLXProxyInTerminal()
+                        } label: {
+                            Label("Run Proxy", systemImage: "terminal")
+                        }
+                        .help("Open Terminal and run: python3 rapid-mlx-proxy.py --port 8081 --upstream http://127.0.0.1:8000 --max-tool-chars 8000")
+
+                        Button {
+                            let cmd = rapidMLXProxyShellCommand()
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(cmd, forType: .string)
+                            copiedProxyCmd = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copiedProxyCmd = false
+                            }
+                        } label: {
+                            Label(
+                                copiedProxyCmd ? "Copied" : "Copy cmd",
+                                systemImage: copiedProxyCmd ? "checkmark" : "doc.on.doc"
+                            )
+                        }
+                        .help("Copy command to run rapid-mlx-proxy.py in Terminal")
+
+                        Button {
+                            fetchRapidMLXModels()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isFetchingRapidModels {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                                Text("fetch 'rapid-mlx ls' models")
+                            }
+                        }
+                        .disabled(isFetchingRapidModels)
+                        Spacer()
+                    }
+
+                    if let rapidModelsError {
+                        Text(rapidModelsError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+
+                    if !rapidModels.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(rapidModels) { model in
+                                    let isCopied = copiedRapidModel == model.target
+                                    HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(model.target)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            if !model.size.isEmpty {
+                                                Text(model.size)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        Button {
+                                            let cmd = "rapid-mlx serve \(model.target)"
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(cmd, forType: .string)
+                                            copiedRapidModel = model.target
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                                if copiedRapidModel == model.target {
+                                                    copiedRapidModel = nil
+                                                }
+                                            }
+                                        } label: {
+                                            Label(
+                                                isCopied ? "Copied" : "Copy serve",
+                                                systemImage: isCopied ? "checkmark" : "doc.on.doc"
+                                            )
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .help("Copy: rapid-mlx serve \(model.target)")
+                                    }
+                                }
+                            }
+                        }
+                        .frame(height: min(CGFloat(rapidModels.count) * 38 + 8, 200))
+                    }
                 }
-                .help("Show server logs")
             }
+            .padding(16)
         }
+        .frame(width: 460)
     }
 
     private func connectToServer() {
@@ -392,9 +454,63 @@ struct ContentView: View {
         }
         guard !cleaned.isEmpty else { return }
         engine.baseURL = cleaned
-        showConnectPopover = false
+        showSettings = false
         Task {
             await engine.fetchModels()
+        }
+    }
+
+    private func rapidMLXProxyShellCommand() -> String {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        candidates.append(cwd.appendingPathComponent("rapid-mlx-proxy.py"))
+        candidates.append(cwd.deletingLastPathComponent().appendingPathComponent("rapid-mlx-proxy.py"))
+
+        var dir = Bundle.main.bundleURL
+        for _ in 0..<6 {
+            candidates.append(dir.appendingPathComponent("rapid-mlx-proxy.py"))
+            dir.deleteLastPathComponent()
+        }
+
+        let sourceRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        candidates.append(sourceRoot.appendingPathComponent("rapid-mlx-proxy.py"))
+
+        let proxyDir = candidates.first(where: { fm.fileExists(atPath: $0.path) })?
+            .deletingLastPathComponent().path ?? sourceRoot.path
+
+        let escapedDir = proxyDir.replacingOccurrences(of: "'", with: "'\\''")
+        return "cd '\(escapedDir)' && python3 rapid-mlx-proxy.py --port 8081 --upstream http://127.0.0.1:8000 --max-tool-chars 8000"
+    }
+
+    private func runRapidMLXProxyInTerminal() {
+        if proxyManager.state.isRunningOrStarting {
+            proxyManager.stop()
+        }
+        connectURL = "http://127.0.0.1:8081"
+        engine.baseURL = "http://127.0.0.1:8081"
+
+        let shellCmd = rapidMLXProxyShellCommand()
+        let appleScriptCmd = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = [
+            "-e", "tell application \"Terminal\" to activate",
+            "-e", "tell application \"Terminal\" to do script \"\(appleScriptCmd)\""
+        ]
+        process.terminationHandler = { _ in }
+        do {
+            try process.run()
+        } catch {
+            AppLogger.error("Failed to open Terminal for rapid-mlx-proxy.py: \(error.localizedDescription)")
         }
     }
 
@@ -413,9 +529,16 @@ struct ContentView: View {
 
             do {
                 try process.run()
+                // Drain stdout and stderr concurrently BEFORE waitUntilExit() to avoid 64 KB pipe deadlocks.
+                async let outRead = Task.detached(priority: .userInitiated) {
+                    outPipe.fileHandleForReading.readDataToEndOfFile()
+                }.value
+                async let errRead = Task.detached(priority: .userInitiated) {
+                    errPipe.fileHandleForReading.readDataToEndOfFile()
+                }.value
+                let (outData, errData) = await (outRead, errRead)
                 process.waitUntilExit()
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+
                 let output = String(data: outData, encoding: .utf8) ?? ""
                 let errOutput = String(data: errData, encoding: .utf8) ?? ""
 
@@ -726,9 +849,9 @@ private struct EntryRow: View {
 
                         if !output.isEmpty && !(editArgs != nil && output == "OK") {
                             let maxPreview = 500
-                            let isTruncated = output.utf8.count > maxPreview
+                            let isTruncated = output.count > maxPreview
                             let displayOutput = isTruncated
-                                ? String(output.prefix(maxPreview)) + "\n… (truncated, \(output.utf8.count) bytes total)"
+                                ? String(output.prefix(maxPreview)) + "\n… (truncated, \(output.count) chars / \(output.utf8.count) bytes total)"
                                 : output
                             Text("Output")
                                 .font(.caption2.weight(.semibold))
@@ -813,6 +936,8 @@ private struct EditFileArgs: Decodable {
     let path: String
     let oldText: String
     let newText: String
+    let sideBySideRows: [SideBySideRow]
+    let diffStats: (added: Int, removed: Int)
 
     enum CodingKeys: String, CodingKey {
         case path
@@ -838,12 +963,50 @@ private struct EditFileArgs: Decodable {
         let right: SideCell
     }
 
-    static func parse(_ raw: String) -> EditFileArgs? {
-        guard let data = raw.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(EditFileArgs.self, from: data)
+    private final class CachedBox {
+        let value: EditFileArgs
+        init(_ value: EditFileArgs) { self.value = value }
     }
 
-    var sideBySideRows: [SideBySideRow] {
+    private static let cache: NSCache<NSString, CachedBox> = {
+        let c = NSCache<NSString, CachedBox>()
+        c.countLimit = 128
+        return c
+    }()
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try container.decode(String.self, forKey: .path)
+        self.oldText = try container.decode(String.self, forKey: .oldText)
+        self.newText = try container.decode(String.self, forKey: .newText)
+
+        let rows = Self.computeSideBySideRows(oldText: oldText, newText: newText)
+        self.sideBySideRows = rows
+        var added = 0
+        var removed = 0
+        for row in rows {
+            if row.left.kind == .removed { removed += 1 }
+            if row.right.kind == .added { added += 1 }
+        }
+        self.diffStats = (added, removed)
+    }
+
+    static func parse(_ raw: String) -> EditFileArgs? {
+        let key = raw as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached.value
+        }
+        guard let data = raw.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode(EditFileArgs.self, from: data) else {
+            return nil
+        }
+        if raw.utf8.count <= 131_072 {
+            cache.setObject(CachedBox(parsed), forKey: key)
+        }
+        return parsed
+    }
+
+    private static func computeSideBySideRows(oldText: String, newText: String) -> [SideBySideRow] {
         let normOld = oldText.replacingOccurrences(of: "\r\n", with: "\n")
         let normNew = newText.replacingOccurrences(of: "\r\n", with: "\n")
         let oldLines = normOld.isEmpty ? [] : normOld.components(separatedBy: "\n")
@@ -905,16 +1068,6 @@ private struct EditFileArgs: Decodable {
         }
 
         return rows
-    }
-
-    var diffStats: (added: Int, removed: Int) {
-        var added = 0
-        var removed = 0
-        for row in sideBySideRows {
-            if row.left.kind == .removed { removed += 1 }
-            if row.right.kind == .added { added += 1 }
-        }
-        return (added, removed)
     }
 }
 
@@ -1148,8 +1301,36 @@ private struct ServerLogsSheet: View {
         }
     }
 
+    private static let maxTailBytes: UInt64 = 65_536
+
     private func loadLog() {
-        logText = (try? String(contentsOfFile: selectedLog.path, encoding: .utf8)) ?? ""
+        let next = Self.readLogTail(atPath: selectedLog.path, maxBytes: Self.maxTailBytes)
+        if next != logText {
+            logText = next
+        }
+    }
+
+    private static func readLogTail(atPath path: String, maxBytes: UInt64) -> String {
+        let url = URL(fileURLWithPath: path)
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return ""
+        }
+        defer { try? handle.close() }
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        guard fileSize > 0 else { return "" }
+        let startOffset = fileSize > maxBytes ? fileSize - maxBytes : 0
+        try? handle.seek(toOffset: startOffset)
+        guard let data = try? handle.readToEnd(), !data.isEmpty else {
+            return ""
+        }
+        var text = String(decoding: data, as: UTF8.self)
+        if startOffset > 0 {
+            if let firstNewline = text.firstIndex(of: "\n") {
+                text = "… (showing last \(maxBytes / 1024) KB of \(fileSize / 1024) KB)\n"
+                    + String(text[text.index(after: firstNewline)...])
+            }
+        }
+        return text
     }
 }
 
@@ -1250,5 +1431,59 @@ private struct RapidMLXModel: Identifiable {
         }
 
         return models
+    }
+}
+
+private struct WelcomeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var hideWelcomeMessage: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 64, height: 64)
+
+                Text("Welcome to Maakloei")
+                    .font(.title2.bold())
+
+                Text("Your local AI coding assistant powered by MLX.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Select a project folder from the top bar.", systemImage: "folder")
+                    Label("Start the local server or connect to an existing one.", systemImage: "server.rack")
+                    Label("Pick a model and start chatting.", systemImage: "bubble.left.and.bubble.right")
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .padding(24)
+
+            Divider()
+
+            HStack {
+                Toggle("Don't show this again", isOn: $hideWelcomeMessage)
+                    .toggleStyle(.checkbox)
+
+                Spacer()
+
+                Button("Close") {
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .frame(width: 420)
     }
 }

@@ -42,15 +42,23 @@ final class ProxyServerManager {
         self.fullOffline = UserDefaults.standard.bool(forKey: Self.fullOfflineKey)
     }
 
-    func toggle(baseURL: String = "http://127.0.0.1:8082", onReady: (@MainActor () async -> Void)? = nil) {
+    func toggle(
+        baseURL: String = "http://127.0.0.1:8082",
+        apiKey: String = "",
+        onReady: (@MainActor () async -> Void)? = nil
+    ) {
         if state.isRunningOrStarting {
             stop()
         } else {
-            start(baseURL: baseURL, onReady: onReady)
+            start(baseURL: baseURL, apiKey: apiKey, onReady: onReady)
         }
     }
 
-    func start(baseURL: String = "http://127.0.0.1:8082", onReady: (@MainActor () async -> Void)? = nil) {
+    func start(
+        baseURL: String = "http://127.0.0.1:8082",
+        apiKey: String = "",
+        onReady: (@MainActor () async -> Void)? = nil
+    ) {
         guard !state.isRunningOrStarting else { return }
 
         guard let scriptPath = resolveScriptPath() else {
@@ -62,6 +70,13 @@ final class ProxyServerManager {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         var arguments = ["python3", scriptPath]
+        if let port = URL(string: baseURL)?.port {
+            arguments.append(contentsOf: ["--port", String(port)])
+        }
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            arguments.append(contentsOf: ["--api-key", trimmedKey])
+        }
         if fullOffline {
             arguments.append("--offline")
         }
@@ -120,7 +135,7 @@ final class ProxyServerManager {
         readinessTask?.cancel()
         readinessTask = Task { [weak self] in
             guard let self else { return }
-            let ready = await self.waitForReady(baseURL: baseURL)
+            let ready = await self.waitForReady(baseURL: baseURL, apiKey: trimmedKey)
             guard !Task.isCancelled else { return }
             if ready, self.process === proc, proc.isRunning {
                 self.state = .running
@@ -136,20 +151,28 @@ final class ProxyServerManager {
     }
 
     func stop() {
-        readinessTask?.cancel()
-        readinessTask = nil
-
-        guard let proc = process else {
-            state = .stopped
-            return
-        }
-        process = nil
-        state = .stopped
-
-        guard proc.isRunning else { return }
+        guard let proc = detachRunningProcess() else { return }
         proc.terminate()
 
-        let deadline = Date().addingTimeInterval(2.5)
+        // Wait off the main actor so UI never freezes, giving mlx-lazy-proxy.py
+        // enough time (4.5s > proxy's 2.0s child shutdown) to terminate mlx_lm.server cleanly.
+        let pid = proc.processIdentifier
+        Task.detached(priority: .utility) {
+            let deadline = Date().addingTimeInterval(4.5)
+            while proc.isRunning && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+            if proc.isRunning {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    func stopSynchronously(timeout: TimeInterval = 4.0) {
+        guard let proc = detachRunningProcess() else { return }
+        proc.terminate()
+
+        let deadline = Date().addingTimeInterval(timeout)
         while proc.isRunning && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
@@ -158,12 +181,30 @@ final class ProxyServerManager {
         }
     }
 
-    private func waitForReady(baseURL: String) async -> Bool {
+    private func detachRunningProcess() -> Process? {
+        readinessTask?.cancel()
+        readinessTask = nil
+
+        guard let proc = process else {
+            state = .stopped
+            return nil
+        }
+        process = nil
+        state = .stopped
+        return proc.isRunning ? proc : nil
+    }
+
+    private func waitForReady(baseURL: String, apiKey: String) async -> Bool {
         guard let url = URL(string: "\(baseURL)/v1/models") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.0
+        if !apiKey.isEmpty {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
         for _ in 0..<25 {
             if Task.isCancelled { return false }
             do {
-                let (_, response) = try await URLSession.shared.data(from: url)
+                let (_, response) = try await URLSession.shared.data(for: req)
                 if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
                     return true
                 }

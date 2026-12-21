@@ -22,7 +22,7 @@ struct MaakloeiGUIApp: App {
             }
             CommandMenu("Agent") {
                 Button(proxyManager.state.isRunningOrStarting ? "Stop Server" : "Start Server") {
-                    proxyManager.toggle(baseURL: engine.baseURL) {
+                    proxyManager.toggle(baseURL: engine.baseURL, apiKey: engine.apiKey) {
                         await engine.fetchModels()
                     }
                 }
@@ -72,6 +72,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ProxyServerManager.shared.stop()
+        ProxyServerManager.shared.stopSynchronously()
     }
 }
