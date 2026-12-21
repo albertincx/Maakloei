@@ -4,7 +4,6 @@ import SwiftUI
 struct ContentView: View {
     @Bindable var engine: AgentEngine
     @Bindable var proxyManager: ProxyServerManager
-    @State private var prompt: String = ""
     @State private var showChatsSidebar: Bool = false
     @State private var showServerLogs: Bool = false
     @State private var showConnectPopover: Bool = false
@@ -25,7 +24,17 @@ struct ContentView: View {
                 Divider()
                 chatArea
                 Divider()
-                composerBar
+                ComposerBar(
+                    workDir: engine.workDir,
+                    isRunning: engine.isRunning,
+                    runStartDate: engine.runStartDate,
+                    onSubmit: { text in
+                        submitPrompt(text)
+                    },
+                    onCancel: {
+                        engine.cancel()
+                    }
+                )
             }
         }
         .sheet(isPresented: $showServerLogs) {
@@ -513,63 +522,15 @@ struct ContentView: View {
         }
     }
 
-    private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField("Ask Maakloei…", text: $prompt, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...8)
-                .padding(8)
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.primary.opacity(0.15), lineWidth: 1)
-                )
-                .onSubmit {
-                    submitPrompt()
-                }
-
-            if engine.isRunning {
-                if let start = engine.runStartDate {
-                    TimelineView(.periodic(from: start, by: 1.0)) { ctx in
-                        let secs = Int(ctx.date.timeIntervalSince(start))
-                        Text("\(secs)s")
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Button {
-                    engine.cancel()
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .keyboardShortcut(.escape, modifiers: [])
-            } else {
-                Button {
-                    submitPrompt()
-                } label: {
-                    Label("Send", systemImage: "paperplane.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(12)
-        .background(.bar)
-    }
-
-    private func submitPrompt() {
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+    private func submitPrompt(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
         if engine.workDir.isEmpty {
             pickFolder()
-            guard !engine.workDir.isEmpty else { return }
+            guard !engine.workDir.isEmpty else { return false }
         }
-        let text = prompt
-        prompt = ""
         engine.send(prompt: text)
+        return true
     }
 
     private func pickFolder() {
