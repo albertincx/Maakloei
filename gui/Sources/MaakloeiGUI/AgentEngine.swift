@@ -1209,6 +1209,9 @@ final class AgentEngine {
                         return Self.oldTextNotFoundError(in: normContent, old: normOld)
                     }
                 }
+                if updated == content {
+                    return "Error: no changes made (old_text and new_text are identical)."
+                }
                 try updated.write(to: full, atomically: true, encoding: .utf8)
                 return "OK"
             } catch {

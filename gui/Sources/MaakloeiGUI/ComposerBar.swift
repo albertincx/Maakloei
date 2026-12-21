@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import SwiftUI
+import AVFoundation
 
 @MainActor
 @Observable
@@ -296,8 +297,10 @@ struct ComposerBar: View {
     let runStartDate: Date?
     let onSubmit: (String) -> Bool
     let onCancel: () -> Void
-
+    @StateObject var audioRecorder: AudioRecorder = AudioRecorder()
+    @State private var isRecording: Bool = false
     @State private var model = ComposerModel()
+    @State private var recordingFileName: String? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -307,8 +310,8 @@ struct ComposerBar: View {
 
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
-                    if model.text.isEmpty {
-                        Text("Ask Maakloei… (type @ to attach a file)")
+                    if model.text.isEmpty && !audioRecorder.isRecording {
+                        Text("Ask Maakloei… (type @ to attach a file, or press mic to record)")
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
@@ -329,7 +332,7 @@ struct ComposerBar: View {
                         .stroke(Color.primary.opacity(0.15), lineWidth: 1)
                 )
 
-                if isRunning {
+                if audioRecorder.isRecording {
                     if let start = runStartDate {
                         TimelineView(.periodic(from: start, by: 1.0)) { ctx in
                             let secs = Int(ctx.date.timeIntervalSince(start))
@@ -339,7 +342,7 @@ struct ComposerBar: View {
                         }
                     }
                     Button {
-                        onCancel()
+                        audioRecorder.stopRecording()
                     } label: {
                         Label("Stop", systemImage: "stop.fill")
                     }
@@ -354,6 +357,21 @@ struct ComposerBar: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.hasContent)
+
+                    // Button {
+                    //     if audioRecorder.isRecording {
+                    //         audioRecorder.stopRecording()
+                    //     } else {
+                    //         audioRecorder.startRecording()
+                    //     }
+                    // } label: {
+                    //     Label(
+                    //         audioRecorder.isRecording ? "Stop" : "Record",
+                    //         systemImage: audioRecorder.isRecording ? "stop.fill" : "mic.fill"
+                    //     )
+                    // }
+                    // .buttonStyle(.bordered)
+                    // .tint(audioRecorder.isRecording ? .red : .green)
                 }
             }
             .padding(12)
@@ -364,6 +382,15 @@ struct ComposerBar: View {
         }
         .onChange(of: workDir) { _, newDir in
             model.setWorkDir(newDir)
+        }
+        .onChange(of: audioRecorder) { _, _ in
+            isRecording = audioRecorder.isRecording
+            if let url = audioRecorder.recordingURL {
+                let fileName = url.lastPathComponent
+                recordingFileName = fileName
+            } else {
+                recordingFileName = nil
+            }
         }
     }
 
@@ -448,9 +475,27 @@ struct ComposerBar: View {
     }
 
     private func handleSubmit() {
-        guard !isRunning, model.hasContent else { return }
-        if onSubmit(model.text) {
-            model.clearText()
+        guard !isRunning else { return }
+        
+        if isRecording {
+            audioRecorder.stopRecording()
+            if let url = audioRecorder.recordingURL {
+                let data = try? Data(contentsOf: url); guard data != nil else {
+                    print("Failed to load recording: \(url)")
+                    return
+                }
+                // TODO: Add transcription here (using Whisper or Speech framework)
+                // For now, save the audio file and let the user know
+                model.text = "[Audio recording saved: \(url.lastPathComponent)]\n\nPlease review the audio file. Transcription will be added when voice-to-text is enabled."
+                model.hasContent = true
+                if onSubmit(model.text) {
+                    model.clearText()
+                }
+            }
+        } else if model.hasContent {
+            if onSubmit(model.text) {
+                model.clearText()
+            }
         }
     }
 }

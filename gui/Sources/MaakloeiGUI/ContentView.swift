@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 struct ContentView: View {
@@ -8,6 +9,8 @@ struct ContentView: View {
     @State private var showServerLogs: Bool = false
     @AppStorage("maakloei.hideWelcomeMessage") private var hideWelcomeMessage: Bool = false
     @State private var showWelcomeSheet: Bool = false
+    @StateObject private var audioRecorder: AudioRecorder = AudioRecorder()
+    @State private var recordingFileName: String? = nil
     @State private var showSettings: Bool = false
     @State private var connectURL: String = ""
     @State private var rapidModels: [RapidMLXModel] = []
@@ -36,7 +39,8 @@ struct ContentView: View {
                     },
                     onCancel: {
                         engine.cancel()
-                    }
+                    },
+                    audioRecorder: audioRecorder
                 )
             }
         }
@@ -352,12 +356,12 @@ struct ContentView: View {
                     }
 
                     HStack {
-                        Button {
-                            runRapidMLXProxyInTerminal()
-                        } label: {
-                            Label("Run Proxy", systemImage: "terminal")
-                        }
-                        .help("Open Terminal and run: python3 rapid-mlx-proxy.py --port 8081 --upstream http://127.0.0.1:8000 --max-tool-chars 8000")
+                        // Hidden: Button {
+                        //     runRapidMLXProxyInTerminal()
+                        // } label: {
+                        //     Label("Run Proxy", systemImage: "terminal")
+                        // }
+                        // .help("Open Terminal and run: python3 rapid-mlx-proxy.py --port 8081 --upstream http://127.0.0.1:8000 --max-tool-chars 8000")
 
                         Button {
                             let cmd = rapidMLXProxyShellCommand()
@@ -786,13 +790,18 @@ private struct EntryRow: View {
 
                             let stats = editArgs.diffStats
                             HStack(spacing: 4) {
-                                if stats.added > 0 {
-                                    Text("+\(stats.added)")
-                                        .foregroundStyle(.green)
-                                }
-                                if stats.removed > 0 {
-                                    Text("-\(stats.removed)")
-                                        .foregroundStyle(.red)
+                                if stats.added == 0 && stats.removed == 0 {
+                                    Text("no changes")
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    if stats.added > 0 {
+                                        Text("+\(stats.added)")
+                                            .foregroundStyle(.green)
+                                    }
+                                    if stats.removed > 0 {
+                                        Text("-\(stats.removed)")
+                                            .foregroundStyle(.red)
+                                    }
                                 }
                             }
                             .font(.system(.caption2, design: .monospaced).weight(.semibold))
@@ -1458,6 +1467,13 @@ private struct WelcomeSheet: View {
                     Label("Select a project folder from the top bar.", systemImage: "folder")
                     Label("Start the local server or connect to an existing one.", systemImage: "server.rack")
                     Label("Pick a model and start chatting.", systemImage: "bubble.left.and.bubble.right")
+                    Divider()
+                    Label("Run proxy first:", systemImage: "play.fill")
+                    Text("python3 rapid-mlx-proxy.py --port 8081 --upstream http://127.0.0.1:8000 --max-tool-chars 8000")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                    Label("Make sure the Rapid MLX proxy is running before starting the server.", systemImage: "exclamationmark.triangle")
                 }
                 .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1485,5 +1501,86 @@ private struct WelcomeSheet: View {
             .padding(.vertical, 14)
         }
         .frame(width: 420)
+    }
+}
+
+// MARK: - Audio Recorder
+class AudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
+    @Published var isRecording: Bool = false
+    @Published var recordingURL: URL?
+    @Published var recordingDuration: TimeInterval = 0
+    
+    private var audioRecorder: AVAudioRecorder?
+    private var fileManager = FileManager.default
+    
+    let documentDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    
+    func startRecording() {
+        guard !isRecording else { return }
+        
+        let fileName = UUID().uuidString + ".m4a"
+        let fileURL = documentDirectory.appendingPathComponent(fileName)
+        
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 44100.0,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+        ]
+        
+        do {
+            let recorder = try AVAudioRecorder(url: fileURL, settings: settings)
+            recorder.delegate = self
+            recorder.isMeteringEnabled = true
+            recorder.prepareToRecord()
+            recorder.record()
+            
+            self.audioRecorder = recorder
+            isRecording = true
+            recordingURL = fileURL
+            recordingDuration = 0
+        } catch {
+            print("Failed to start recording: \(error)")
+        }
+    }
+    
+    func stopRecording() {
+        guard isRecording else { return }
+        
+        audioRecorder?.stop()
+        isRecording = false
+    }
+    
+    // MARK: - AVAudioRecorderDelegate
+    func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        if flag {
+            recordingURL = recorder.url
+        }
+    }
+    
+    func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+        if let error = error {
+            print("Audio recording encode error: \(error)")
+        }
+        isRecording = false
+        audioRecorder = nil
+    }
+    
+    func audioRecorderShouldAllowOthersToRecord() -> Bool {
+        return true
+    }
+
+    
+    func audioRecorderDidStartRecording(_ recorder: AVAudioRecorder) {
+        isRecording = true
+        recordingURL = recorder.url
+    }
+    
+    func audioRecorderPauseWasRequested() {
+        audioRecorder?.stop()
+    }
+    
+    func audioRecorderPlayWasRequested() {
+        audioRecorder?.record()
     }
 }

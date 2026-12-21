@@ -37,16 +37,18 @@ HOP_BY_HOP_HEADERS = {
 def truncate_text(text: str, limit: int, label: str = "output") -> tuple[str, bool]:
     if limit <= 0 or len(text) <= limit:
         return text, False
-    head_len = int(limit * 0.75)
-    tail_len = max(0, limit - head_len)
+    marker_template = "\n... [truncated {omitted} chars of {label}; orig {orig}] ...\n"
+    # Estimate marker size so total output stays within `limit`
+    est_marker_len = len(marker_template.format(omitted=len(text), label=label, orig=len(text)))
+    budget = max(0, limit - est_marker_len)
+    head_len = int(budget * 0.75)
+    tail_len = max(0, budget - head_len)
     omitted = len(text) - head_len - tail_len
-    marker = (
-        f"\n\n... [truncated {omitted} chars of {label} by rapid-mlx-proxy; "
-        f"original {len(text)} chars, limit {limit}] ...\n\n"
-    )
-    if tail_len > 0:
-        return text[:head_len] + marker + text[-tail_len:], True
-    return text[:head_len] + marker, True
+    marker = marker_template.format(omitted=omitted, label=label, orig=len(text))
+    result = (text[:head_len] + marker + text[-tail_len:]) if tail_len > 0 else (text[:head_len] + marker)
+    if len(result) >= len(text):
+        return text, False
+    return result, True
 
 
 def sanitize_content(content: Any, limit: int, label: str, stats: list[tuple[str, int, int]]) -> Any:
@@ -81,26 +83,66 @@ def sanitize_content(content: Any, limit: int, label: str, stats: list[tuple[str
     return content
 
 
-def sanitize_payload(payload: dict[str, Any], max_tool_chars: int, max_msg_chars: int) -> tuple[dict[str, Any], list[tuple[str, int, int]]]:
+def compute_compact_cutoff(total_tools: int, keep_recent: int, batch_size: int) -> int:
+    """Return how many oldest tool outputs to compact, advancing in fixed batches
+    so the prompt prefix stays byte-identical between batches (preserving KV cache)."""
+    if keep_recent < 0 or total_tools <= keep_recent:
+        return 0
+    excess = total_tools - keep_recent
+    if batch_size <= 1:
+        return excess
+    return (excess // batch_size) * batch_size
+
+
+def sanitize_payload(
+    payload: dict[str, Any],
+    max_tool_chars: int,
+    max_msg_chars: int,
+    keep_recent_tools: int = 10,
+    old_tool_chars: int = 400,
+    compact_batch: int = 10,
+) -> tuple[dict[str, Any], list[tuple[str, int, int]]]:
     stats: list[tuple[str, int, int]] = []
 
     # OpenAI Chat Completions & Anthropic Messages
     messages = payload.get("messages")
     if isinstance(messages, list):
+        total_tools = 0
+        for msg in messages:
+            if not isinstance(msg, dict) or "content" not in msg:
+                continue
+            if msg.get("role") == "tool":
+                total_tools += 1
+            elif isinstance(msg["content"], list):
+                for part in msg["content"]:
+                    if isinstance(part, dict) and part.get("type") == "tool_result":
+                        total_tools += 1
+
+        cutoff = compute_compact_cutoff(total_tools, keep_recent_tools, compact_batch)
+        tool_idx = 0
+
         for msg in messages:
             if not isinstance(msg, dict) or "content" not in msg:
                 continue
             role = msg.get("role", "")
             if role == "tool":
-                msg["content"] = sanitize_content(msg["content"], max_tool_chars, "tool", stats)
+                is_old = tool_idx < cutoff
+                tool_idx += 1
+                limit = old_tool_chars if is_old else max_tool_chars
+                label = "old_tool" if is_old else "tool"
+                msg["content"] = sanitize_content(msg["content"], limit, label, stats)
             elif isinstance(msg["content"], list):
                 # Anthropic tool_result blocks live inside role="user" messages
                 new_parts = []
                 for part in msg["content"]:
                     if isinstance(part, dict) and part.get("type") == "tool_result":
+                        is_old = tool_idx < cutoff
+                        tool_idx += 1
+                        limit = old_tool_chars if is_old else max_tool_chars
+                        label = "old_tool_result" if is_old else "tool_result"
                         part = dict(part)
                         if "content" in part:
-                            part["content"] = sanitize_content(part["content"], max_tool_chars, "tool_result", stats)
+                            part["content"] = sanitize_content(part["content"], limit, label, stats)
                         new_parts.append(part)
                     else:
                         new_parts.append(part)
@@ -111,18 +153,38 @@ def sanitize_payload(payload: dict[str, Any], max_tool_chars: int, max_msg_chars
     # OpenAI Responses API
     inp = payload.get("input")
     if isinstance(inp, list):
+        total_tools = sum(
+            1
+            for item in inp
+            if isinstance(item, dict) and item.get("type") == "function_call_output" and "output" in item
+        )
+        cutoff = compute_compact_cutoff(total_tools, keep_recent_tools, compact_batch)
+        tool_idx = 0
+
         for item in inp:
             if not isinstance(item, dict):
                 continue
             if item.get("type") == "function_call_output" and "output" in item:
-                item["output"] = sanitize_content(item["output"], max_tool_chars, "function_call_output", stats)
+                is_old = tool_idx < cutoff
+                tool_idx += 1
+                limit = old_tool_chars if is_old else max_tool_chars
+                label = "old_function_call_output" if is_old else "function_call_output"
+                item["output"] = sanitize_content(item["output"], limit, label, stats)
             elif "content" in item:
                 item["content"] = sanitize_content(item["content"], max_msg_chars, item.get("role", "input"), stats)
 
     return payload, stats
 
 
-def make_handler(upstream_url: str, max_tool_chars: int, max_msg_chars: int, timeout: float):
+def make_handler(
+    upstream_url: str,
+    max_tool_chars: int,
+    max_msg_chars: int,
+    timeout: float,
+    keep_recent_tools: int = 10,
+    old_tool_chars: int = 400,
+    compact_batch: int = 10,
+):
     parsed = urllib.parse.urlsplit(upstream_url)
     upstream_scheme = parsed.scheme or "http"
     upstream_host = parsed.hostname or "127.0.0.1"
@@ -183,11 +245,27 @@ def make_handler(upstream_url: str, max_tool_chars: int, max_msg_chars: int, tim
                 try:
                     payload = json.loads(body)
                     if isinstance(payload, dict):
-                        payload, stats = sanitize_payload(payload, max_tool_chars, max_msg_chars)
+                        payload, stats = sanitize_payload(
+                            payload,
+                            max_tool_chars,
+                            max_msg_chars,
+                            keep_recent_tools=keep_recent_tools,
+                            old_tool_chars=old_tool_chars,
+                            compact_batch=compact_batch,
+                        )
                         if stats:
                             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                            summary = ", ".join(f"{lbl} {orig}->{new}" for lbl, orig, new in stats)
-                            sys.stderr.write(f"[proxy] truncated ({summary})\n")
+                            grouped: dict[str, list[int]] = {}
+                            for lbl, orig, new in stats:
+                                entry = grouped.setdefault(lbl, [0, 0, 0])
+                                entry[0] += 1
+                                entry[1] += orig
+                                entry[2] += new
+                            summary = ", ".join(
+                                f"{lbl} x{cnt} ({orig}->{new})"
+                                for lbl, (cnt, orig, new) in grouped.items()
+                            )
+                            sys.stderr.write(f"[proxy] truncated {summary}\n")
                 except Exception as exc:
                     sys.stderr.write(f"[proxy] json sanitize skipped: {exc}\n")
 
@@ -276,14 +354,27 @@ def main() -> None:
     parser.add_argument("--upstream", default=os.getenv("UPSTREAM_URL", "http://127.0.0.1:8080"))
     parser.add_argument("--max-tool-chars", type=int, default=int(os.getenv("MAX_TOOL_CHARS", "24000")))
     parser.add_argument("--max-msg-chars", type=int, default=int(os.getenv("MAX_MSG_CHARS", "120000")))
+    parser.add_argument("--keep-recent-tools", type=int, default=int(os.getenv("KEEP_RECENT_TOOLS", "10")))
+    parser.add_argument("--old-tool-chars", type=int, default=int(os.getenv("OLD_TOOL_CHARS", "400")))
+    parser.add_argument("--compact-batch", type=int, default=int(os.getenv("COMPACT_BATCH", "10")))
     parser.add_argument("--timeout", type=float, default=float(os.getenv("PROXY_TIMEOUT", "600")))
     args = parser.parse_args()
 
-    handler = make_handler(args.upstream, args.max_tool_chars, args.max_msg_chars, args.timeout)
+    handler = make_handler(
+        args.upstream,
+        args.max_tool_chars,
+        args.max_msg_chars,
+        args.timeout,
+        keep_recent_tools=args.keep_recent_tools,
+        old_tool_chars=args.old_tool_chars,
+        compact_batch=args.compact_batch,
+    )
     server = ThreadingHTTPServer((args.host, args.port), handler)
     sys.stderr.write(
         f"[proxy] listening on http://{args.host}:{args.port} -> {args.upstream} "
-        f"(max_tool_chars={args.max_tool_chars}, max_msg_chars={args.max_msg_chars})\n"
+        f"(max_tool_chars={args.max_tool_chars}, max_msg_chars={args.max_msg_chars}, "
+        f"keep_recent_tools={args.keep_recent_tools}, old_tool_chars={args.old_tool_chars}, "
+        f"compact_batch={args.compact_batch})\n"
     )
     try:
         server.serve_forever()
