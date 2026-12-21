@@ -86,6 +86,7 @@ struct ChatSession: Identifiable, Codable {
     var title: String
     let createdAt: Date
     var updatedAt: Date
+    var workDir: String?
     var entries: [ChatEntry]
 
     init(
@@ -93,12 +94,14 @@ struct ChatSession: Identifiable, Codable {
         title: String = "New Chat",
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
+        workDir: String? = nil,
         entries: [ChatEntry] = []
     ) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.workDir = workDir
         self.entries = entries
     }
 }
@@ -131,6 +134,7 @@ final class AgentEngine {
         }
     }
     var workDir: String
+    var recentWorkDirs: [String] = []
     var models: [String] = []
     var selectedModel: String = "" {
         didSet {
@@ -145,16 +149,37 @@ final class AgentEngine {
         case runningTool(String)
     }
 
+    private struct SessionRunState {
+        var task: Task<Void, Never>?
+        var activityPhase: ActivityPhase = .idle
+        var startDate: Date?
+    }
+
     var entries: [ChatEntry] = []
     var sessions: [ChatSession] = []
     var activeSessionID: UUID?
-    var isRunning: Bool = false
-    var activityPhase: ActivityPhase = .idle
     var isLoadingModels: Bool = false
-    var runStartDate: Date?
 
-    private var apiMessages: [APIMessage] = []
-    private var currentTask: Task<Void, Never>?
+    private var runStates: [UUID: SessionRunState] = [:]
+
+    var isRunning: Bool {
+        guard let id = activeSessionID else { return false }
+        return runStates[id]?.task != nil
+    }
+
+    var activityPhase: ActivityPhase {
+        guard let id = activeSessionID else { return .idle }
+        return runStates[id]?.activityPhase ?? .idle
+    }
+
+    var runStartDate: Date? {
+        guard let id = activeSessionID else { return nil }
+        return runStates[id]?.startDate
+    }
+
+    func isSessionRunning(_ id: UUID) -> Bool {
+        runStates[id]?.task != nil
+    }
 
     private static let retentionInterval: TimeInterval = 365 * 24 * 60 * 60
     private static let initialVisibleCount = 10
@@ -176,6 +201,7 @@ final class AgentEngine {
             self.baseURL = savedURL
         }
         self.workDir = Self.resolveInitialWorkDir()
+        self.recentWorkDirs = Self.loadRecentWorkDirs(initial: self.workDir)
         self.selectedModel = UserDefaults.standard.string(forKey: "maakloei.selectedModel") ?? ""
         loadSessions()
     }
@@ -264,8 +290,10 @@ final class AgentEngine {
             sessions = valid
             if let first = valid.first {
                 activeSessionID = first.id
+                if let sessionWorkDir = first.workDir, Self.isValidWorkDir(sessionWorkDir) {
+                    workDir = URL(fileURLWithPath: sessionWorkDir).resolvingSymlinksInPath().standardizedFileURL.path
+                }
                 entries = Array(first.entries.suffix(Self.initialVisibleCount))
-                rebuildAPIMessages(from: first.entries)
             }
             if valid.count != decoded.count {
                 saveSessions()
@@ -287,7 +315,6 @@ final class AgentEngine {
             sessions = [migrated]
             activeSessionID = migrated.id
             entries = Array(valid.suffix(Self.initialVisibleCount))
-            rebuildAPIMessages(from: valid)
             saveSessions()
         }
     }
@@ -304,22 +331,23 @@ final class AgentEngine {
         }
     }
 
-    private func rebuildAPIMessages(from sessionEntries: [ChatEntry]) {
-        apiMessages.removeAll()
+    private func buildAPIMessages(from sessionEntries: [ChatEntry], workDir: String) -> [APIMessage] {
+        var messages: [APIMessage] = []
         if !workDir.isEmpty {
             let systemPrompt = loadSystemPrompt(workDir: workDir)
-            apiMessages.append(APIMessage(role: "system", content: systemPrompt, toolCalls: nil, toolCallId: nil))
+            messages.append(APIMessage(role: "system", content: systemPrompt, toolCalls: nil, toolCallId: nil))
         }
         for entry in sessionEntries {
             switch entry.kind {
             case .user(let text):
-                apiMessages.append(APIMessage(role: "user", content: text, toolCalls: nil, toolCallId: nil))
+                messages.append(APIMessage(role: "user", content: text, toolCalls: nil, toolCallId: nil))
             case .assistant(let text, _, _):
-                apiMessages.append(APIMessage(role: "assistant", content: text, toolCalls: nil, toolCallId: nil))
+                messages.append(APIMessage(role: "assistant", content: text, toolCalls: nil, toolCallId: nil))
             case .tool, .status:
                 break
             }
         }
+        return messages
     }
 
     private func ensureActiveSession(for entry: ChatEntry) -> Int {
@@ -330,6 +358,7 @@ final class AgentEngine {
             title: Self.titleFromEntries([entry]),
             createdAt: entry.timestamp,
             updatedAt: entry.timestamp,
+            workDir: workDir.isEmpty ? nil : workDir,
             entries: []
         )
         sessions.insert(session, at: 0)
@@ -337,10 +366,18 @@ final class AgentEngine {
         return 0
     }
 
-    private func appendEntry(_ entry: ChatEntry, persist: Bool = true) {
-        entries.append(entry)
+    private func appendEntry(_ entry: ChatEntry, toSession sessionID: UUID? = nil, persist: Bool = true) {
+        let targetID = sessionID ?? activeSessionID
+        if targetID == activeSessionID {
+            entries.append(entry)
+        }
         if persist {
-            let idx = ensureActiveSession(for: entry)
+            let idx: Int
+            if let targetID, let existingIdx = sessions.firstIndex(where: { $0.id == targetID }) {
+                idx = existingIdx
+            } else {
+                idx = ensureActiveSession(for: entry)
+            }
             sessions[idx].entries.append(entry)
             sessions[idx].updatedAt = entry.timestamp
             if sessions[idx].title == "New Chat" {
@@ -354,17 +391,46 @@ final class AgentEngine {
         }
     }
 
-    private func updateEntry(id: UUID, kind: ChatEntry.Kind) {
-        if let idx = entries.firstIndex(where: { $0.id == id }) {
+    private func updateEntry(id: UUID, kind: ChatEntry.Kind, inSession sessionID: UUID? = nil) {
+        let targetID = sessionID ?? activeSessionID
+        if targetID == activeSessionID, let idx = entries.firstIndex(where: { $0.id == id }) {
             entries[idx].kind = kind
         }
-        if let sessionID = activeSessionID,
-           let sIdx = sessions.firstIndex(where: { $0.id == sessionID }),
+        if let targetID,
+           let sIdx = sessions.firstIndex(where: { $0.id == targetID }),
            let eIdx = sessions[sIdx].entries.firstIndex(where: { $0.id == id }) {
             sessions[sIdx].entries[eIdx].kind = kind
             sessions[sIdx].updatedAt = Date()
             saveSessions()
         }
+    }
+
+    private static let maxRecentWorkDirs = 10
+
+    private static func loadRecentWorkDirs(initial: String) -> [String] {
+        var list: [String] = []
+        let saved = UserDefaults.standard.stringArray(forKey: "maakloei.recentWorkDirs") ?? []
+        for path in saved where Self.isValidWorkDir(path) {
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+            if !list.contains(resolved) {
+                list.append(resolved)
+            }
+        }
+        if !initial.isEmpty, Self.isValidWorkDir(initial) {
+            let resolved = URL(fileURLWithPath: initial).resolvingSymlinksInPath().standardizedFileURL.path
+            list.removeAll { $0 == resolved }
+            list.insert(resolved, at: 0)
+        }
+        return Array(list.prefix(maxRecentWorkDirs))
+    }
+
+    private func recordRecentWorkDir(_ resolved: String) {
+        recentWorkDirs.removeAll { $0 == resolved }
+        recentWorkDirs.insert(resolved, at: 0)
+        if recentWorkDirs.count > Self.maxRecentWorkDirs {
+            recentWorkDirs = Array(recentWorkDirs.prefix(Self.maxRecentWorkDirs))
+        }
+        UserDefaults.standard.set(recentWorkDirs, forKey: "maakloei.recentWorkDirs")
     }
 
     func setWorkDir(_ path: String) {
@@ -375,11 +441,14 @@ final class AgentEngine {
         }
         let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
         if resolved != workDir {
-            cancel()
-            apiMessages.removeAll()
+            if activeSessionID != nil {
+                activeSessionID = nil
+                entries.removeAll()
+            }
         }
         workDir = resolved
         UserDefaults.standard.set(resolved, forKey: "maakloei.workDir")
+        recordRecentWorkDir(resolved)
     }
 
     func deleteEntry(id: UUID) {
@@ -392,10 +461,12 @@ final class AgentEngine {
     }
 
     func startNewChat() {
-        cancel()
         activeSessionID = nil
         entries.removeAll()
-        apiMessages.removeAll()
+        if let saved = UserDefaults.standard.string(forKey: "maakloei.workDir"),
+           Self.isValidWorkDir(saved) {
+            workDir = URL(fileURLWithPath: saved).resolvingSymlinksInPath().standardizedFileURL.path
+        }
     }
 
     func selectSession(id: UUID) {
@@ -403,20 +474,24 @@ final class AgentEngine {
               let session = sessions.first(where: { $0.id == id }) else {
             return
         }
-        cancel()
         activeSessionID = session.id
+        if let sessionWorkDir = session.workDir, Self.isValidWorkDir(sessionWorkDir) {
+            workDir = URL(fileURLWithPath: sessionWorkDir).resolvingSymlinksInPath().standardizedFileURL.path
+        }
         entries = Array(session.entries.suffix(Self.initialVisibleCount))
-        rebuildAPIMessages(from: session.entries)
     }
 
     func deleteSession(id: UUID) {
+        cancelSession(id: id)
         sessions.removeAll { $0.id == id }
         saveSessions()
         if activeSessionID == id {
             if let next = sessions.first {
                 activeSessionID = next.id
+                if let sessionWorkDir = next.workDir, Self.isValidWorkDir(sessionWorkDir) {
+                    workDir = URL(fileURLWithPath: sessionWorkDir).resolvingSymlinksInPath().standardizedFileURL.path
+                }
                 entries = Array(next.entries.suffix(Self.initialVisibleCount))
-                rebuildAPIMessages(from: next.entries)
             } else {
                 startNewChat()
             }
@@ -428,8 +503,13 @@ final class AgentEngine {
     }
 
     func cancel() {
-        currentTask?.cancel()
-        currentTask = nil
+        guard let id = activeSessionID else { return }
+        cancelSession(id: id)
+    }
+
+    private func cancelSession(id: UUID) {
+        runStates[id]?.task?.cancel()
+        runStates.removeValue(forKey: id)
     }
 
     func fetchModels() async {
@@ -459,53 +539,49 @@ final class AgentEngine {
             return
         }
 
-        if apiMessages.isEmpty {
-            apiMessages.append(APIMessage(role: "system", content: loadSystemPrompt(workDir: workDir), toolCalls: nil, toolCallId: nil))
-        }
-        apiMessages.append(APIMessage(role: "user", content: trimmed, toolCalls: nil, toolCallId: nil))
         appendEntry(ChatEntry(kind: .user(trimmed)))
+        guard let sessionID = activeSessionID else { return }
 
-        isRunning = true
+        let sessionEntries = sessions.first(where: { $0.id == sessionID })?.entries ?? []
+        var messages = buildAPIMessages(from: sessionEntries, workDir: workDir)
+
         let start = Date()
-        runStartDate = start
         let activeModel = selectedModel
         let activeDir = workDir
         let endpoint = "\(baseURL)/v1/chat/completions"
 
-        currentTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
             var totalUsage = Usage()
 
             defer {
-                self.isRunning = false
-                self.activityPhase = .idle
-                self.runStartDate = nil
-                self.currentTask = nil
+                self.runStates.removeValue(forKey: sessionID)
             }
 
             do {
                 while !Task.isCancelled {
-                    self.activityPhase = .thinking
+                    self.runStates[sessionID]?.activityPhase = .thinking
                     let (msg, usage) = try await Self.callLLM(
                         endpoint: endpoint,
                         model: activeModel,
-                        messages: self.apiMessages
+                        messages: messages
                     )
                     totalUsage.add(usage)
-                    self.apiMessages.append(msg)
+                    messages.append(msg)
 
                     let toolCalls = msg.toolCalls ?? []
                     if toolCalls.isEmpty {
                         let elapsed = Date().timeIntervalSince(start)
                         self.appendEntry(
-                            ChatEntry(kind: .assistant(text: msg.content ?? "", elapsed: elapsed, usage: totalUsage))
+                            ChatEntry(kind: .assistant(text: msg.content ?? "", elapsed: elapsed, usage: totalUsage)),
+                            toSession: sessionID
                         )
                         break
                     }
 
                     for tc in toolCalls {
                         try Task.checkCancellation()
-                        self.activityPhase = .runningTool(tc.function.name)
+                        self.runStates[sessionID]?.activityPhase = .runningTool(tc.function.name)
                         let toolEntryID = UUID()
                         let toolStart = Date()
                         self.appendEntry(
@@ -518,7 +594,8 @@ final class AgentEngine {
                                     isRunning: true,
                                     duration: nil
                                 )
-                            )
+                            ),
+                            toSession: sessionID
                         )
 
                         let output = await Task.detached(priority: .userInitiated) {
@@ -538,22 +615,25 @@ final class AgentEngine {
                                 output: output,
                                 isRunning: false,
                                 duration: duration
-                            )
+                            ),
+                            inSession: sessionID
                         )
-                        self.apiMessages.append(
+                        messages.append(
                             APIMessage(role: "tool", content: output, toolCalls: nil, toolCallId: tc.id)
                         )
                     }
                 }
             } catch is CancellationError {
-                self.entries.append(ChatEntry(kind: .status("Cancelled.", isError: false)))
+                self.appendEntry(ChatEntry(kind: .status("Cancelled.", isError: false)), toSession: sessionID, persist: false)
             } catch let urlErr as URLError where urlErr.code == .cancelled {
-                self.entries.append(ChatEntry(kind: .status("Cancelled.", isError: false)))
+                self.appendEntry(ChatEntry(kind: .status("Cancelled.", isError: false)), toSession: sessionID, persist: false)
             } catch {
                 AppLogger.error("Agent error: \(error.localizedDescription)")
-                self.entries.append(ChatEntry(kind: .status("Error: \(error.localizedDescription)", isError: true)))
+                self.appendEntry(ChatEntry(kind: .status("Error: \(error.localizedDescription)", isError: true)), toSession: sessionID, persist: false)
             }
         }
+
+        runStates[sessionID] = SessionRunState(task: task, activityPhase: .thinking, startDate: start)
     }
 
     private func loadSystemPrompt(workDir: String) -> String {
@@ -575,6 +655,13 @@ final class AgentEngine {
         return base
     }
 
+    private static let llmSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 600
+        config.timeoutIntervalForResource = 600
+        return URLSession(configuration: config)
+    }()
+
     private static func callLLM(
         endpoint: String,
         model: String,
@@ -595,11 +682,12 @@ final class AgentEngine {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = 600
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer local", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await llmSession.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let body = String(data: data, encoding: .utf8) ?? ""
             throw NSError(domain: "MaakloeiGUI", code: http.statusCode, userInfo: [

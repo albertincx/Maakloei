@@ -75,13 +75,31 @@ struct ContentView: View {
                             let isActive = session.id == engine.activeSessionID
                             HStack(spacing: 6) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(session.title)
-                                        .font(.callout.weight(isActive ? .semibold : .regular))
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                    Text(session.updatedAt, style: .relative)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 5) {
+                                        if engine.isSessionRunning(session.id) {
+                                            ProgressView()
+                                                .controlSize(.mini)
+                                        }
+                                        Text(session.title)
+                                            .font(.callout.weight(isActive ? .semibold : .regular))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                    HStack(spacing: 4) {
+                                        if let dir = session.workDir, !dir.isEmpty {
+                                            Text(URL(fileURLWithPath: dir).lastPathComponent)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Text("·")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        Text(session.updatedAt, style: .relative)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
@@ -133,8 +151,30 @@ struct ContentView: View {
             }
             .help("Start New Chat (⌘N)")
 
-            Button {
-                pickFolder()
+            Menu {
+                if !engine.recentWorkDirs.isEmpty {
+                    Section("Recent Projects") {
+                        ForEach(engine.recentWorkDirs, id: \.self) { dir in
+                            Button {
+                                engine.setWorkDir(dir)
+                            } label: {
+                                let name = URL(fileURLWithPath: dir).lastPathComponent
+                                if dir == engine.workDir {
+                                    Label(name, systemImage: "checkmark")
+                                } else {
+                                    Text(name)
+                                }
+                            }
+                            .help(dir)
+                        }
+                    }
+                    Divider()
+                }
+                Button {
+                    pickFolder()
+                } label: {
+                    Label("Select Folder…", systemImage: "folder.badge.plus")
+                }
             } label: {
                 Label(
                     engine.workDir.isEmpty ? "Select Folder…" : URL(fileURLWithPath: engine.workDir).lastPathComponent,
@@ -561,9 +601,15 @@ private struct EntryRow: View {
         }
     }
 
+    private static func estimateTokens(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        return max(1, (text.utf8.count + 3) / 4)
+    }
+
     var body: some View {
         switch entry.kind {
         case .user(let text):
+            let tokens = Self.estimateTokens(text)
             HStack {
                 Spacer(minLength: 60)
                 VStack(alignment: .trailing, spacing: 4) {
@@ -574,7 +620,10 @@ private struct EntryRow: View {
                         .background(Color.accentColor.opacity(0.16))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                    HStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("~\(tokens) tok")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                         CopyButton(text: text)
                         MessageMenuButton(onDelete: onDelete)
                     }
@@ -591,15 +640,25 @@ private struct EntryRow: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 HStack(spacing: 8) {
-                    Text(String(
-                        format: "Done in %.2fs  •  %d tokens (%d prompt, %d completion)",
-                        elapsed,
-                        usage.totalTokens,
-                        usage.promptTokens,
-                        usage.completionTokens
-                    ))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    if usage.totalTokens > 0 {
+                        Text(String(
+                            format: "Done in %.2fs  •  %d tok (%d in, %d out)",
+                            elapsed,
+                            usage.totalTokens,
+                            usage.promptTokens,
+                            usage.completionTokens
+                        ))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    } else {
+                        Text(String(
+                            format: "Done in %.2fs  •  ~%d tok",
+                            elapsed,
+                            Self.estimateTokens(text)
+                        ))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
 
                     CopyButton(text: text)
                     MessageMenuButton(onDelete: onDelete)
@@ -662,6 +721,16 @@ private struct EntryRow: View {
                         }
 
                         Spacer()
+
+                        if !isRunning {
+                            let argTokens = Self.estimateTokens(arguments)
+                            let outTokens = Self.estimateTokens(output)
+                            let totalToolTokens = argTokens + outTokens
+                            Text("~\(totalToolTokens) tok")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .help("Args: ~\(argTokens) tok, Output: ~\(outTokens) tok")
+                        }
 
                         if let duration {
                             Text(duration < 1 ? String(format: "%.0fms", duration * 1000) : String(format: "%.2fs", duration))
