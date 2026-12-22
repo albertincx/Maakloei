@@ -1740,19 +1740,49 @@ final class AgentEngine {
         let oldLines = old
             .trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
             .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .map { $0.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
             .filter { !$0.isEmpty }
 
-        if let firstAnchor = oldLines.first {
-            let normAnchor = firstAnchor.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            if let matchIdx = fileLines.firstIndex(where: {
-                $0.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") == normAnchor
-            }) {
-                let start = max(0, matchIdx)
-                let end = min(fileLines.count - 1, matchIdx + max(oldLines.count, 5))
-                let snippet = (start...end).map { "\($0 + 1): \(fileLines[$0])" }.joined(separator: "\n")
-                return "Error: old_text not found in file. Nearest match starts at line \(start + 1):\n\(snippet)\nUse the exact lines from the file before retrying edit_file."
+        guard !fileLines.isEmpty, !oldLines.isEmpty else {
+            return "Error: old_text not found in file. Call read_file to inspect the exact current contents before retrying."
+        }
+
+        let normFileLines = fileLines.map { $0.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
+        let oldSet = Set(oldLines)
+        let windowSize = max(oldLines.count, 1)
+
+        var bestStart: Int?
+        var bestScore = 0
+
+        let maxStart = max(0, fileLines.count - 1)
+        for i in 0...maxStart {
+            let end = min(fileLines.count, i + windowSize)
+            var score = 0
+            for j in i..<end {
+                if oldSet.contains(normFileLines[j]) {
+                    score += 1
+                }
             }
+            // Prefer higher overlap; tie-break by matching the first non-empty old line at index i.
+            if score > bestScore || (score > 0 && score == bestScore && normFileLines[i] == oldLines[0] && bestStart.map({ normFileLines[$0] != oldLines[0] }) == true) {
+                bestScore = score
+                bestStart = i
+            }
+        }
+
+        // Fallback: if no full line matched, search for the longest distinctive line as a substring.
+        if bestStart == nil, let longest = oldLines.max(by: { $0.count < $1.count }), longest.count >= 8 {
+            let needle = String(longest.prefix(40))
+            if let idx = normFileLines.firstIndex(where: { $0.contains(needle) }) {
+                bestStart = idx
+            }
+        }
+
+        if let matchIdx = bestStart {
+            let start = max(0, matchIdx - 1)
+            let end = min(fileLines.count - 1, matchIdx + max(oldLines.count, 5) + 1)
+            let snippet = (start...end).map { "\($0 + 1): \(fileLines[$0])" }.joined(separator: "\n")
+            return "Error: old_text not found in file. Nearest match starts at line \(start + 1):\n\(snippet)\nUse the exact lines from the file before retrying edit_file."
         }
 
         return "Error: old_text not found in file. Call read_file to inspect the exact current contents before retrying."

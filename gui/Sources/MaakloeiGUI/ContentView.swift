@@ -1382,6 +1382,7 @@ private struct EditFileDiffView: View {
                     .padding(.vertical, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .fixedSize(horizontal: false, vertical: true)
             .background(Color.primary.opacity(0.04))
 
             Divider()
