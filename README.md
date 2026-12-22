@@ -1,6 +1,6 @@
 # Maakloei
 
-**English** | [Русский](README.ru.md)
+**English** | [Русский](README.ru.md) | [Mobile (Gemma 4)](mobile_readme.md)
 
 Maakloei is a lightweight, local-first coding agent for Apple Silicon (macOS). It combines a lazy-loading MLX OpenAI-compatible proxy and a native SwiftUI desktop app — running 100% locally with zero cloud dependencies.
 
