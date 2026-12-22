@@ -42,6 +42,39 @@ open Maakloei.app
 
 You can also start/stop `mlx-lazy-proxy.py` directly from the Maakloei app's toolbar (`⌘⇧S`).
 
+## SpannerCG Code Graph Tool (Optional)
+
+Maakloei includes a `spannercg_explore` tool powered by [SpannerCG](https://github.com/cloudspannerecosystem/spannercg) so the coding agent can query symbols, call paths, and blast radius across indexed repositories.
+
+### Setup
+
+1. **Install the CLI** (requires Node.js 22+):
+   ```bash
+   npm install -g @google-cloud/spannercg
+   ```
+
+2. **Connect to a SpannerCG instance**:
+   - **Existing team instance**:
+     ```bash
+     spannercg connect
+     ```
+   - **New instance (Google Cloud Spanner or local Spanner Omni)**:
+     ```bash
+     gcloud auth application-default login
+     spannercg setup
+     ```
+
+3. **Index your repository**:
+   ```bash
+   cd /path/to/your-repo
+   spannercg census
+   spannercg index
+   ```
+   *(Optional: pass `--scip path/to/index.scip` to `spannercg index` for compiler-verified cross-references.)*
+
+4. **Use in Maakloei**:
+   Once `spannercg` is installed and configured, rebuild the macOS app (`cd gui && ./build.sh`) and open your indexed project folder. The agent can then call `spannercg_explore` with a `query` (and optional `repo` name for cross-repo lookups).
+
 ## Project Structure
 
 ```text

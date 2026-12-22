@@ -332,7 +332,7 @@ struct ComposerBar: View {
                         .stroke(Color.primary.opacity(0.15), lineWidth: 1)
                 )
 
-                if audioRecorder.isRecording {
+                if isRunning {
                     if let start = runStartDate {
                         TimelineView(.periodic(from: start, by: 1.0)) { ctx in
                             let secs = Int(ctx.date.timeIntervalSince(start))
@@ -341,6 +341,15 @@ struct ComposerBar: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    Button {
+                        onCancel()
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .keyboardShortcut(.escape, modifiers: [])
+                } else if audioRecorder.isRecording {
                     Button {
                         audioRecorder.stopRecording()
                     } label: {

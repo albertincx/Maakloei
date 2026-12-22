@@ -893,8 +893,10 @@ struct ContentView: View {
                             .id(entry.id)
                         }
                         if engine.isRunning && engine.activityPhase == .thinking {
-                            ThinkingIndicatorRow(startDate: engine.runStartDate)
-                                .id("thinking-indicator")
+                            ThinkingIndicatorRow(startDate: engine.runStartDate) {
+                                engine.cancel()
+                            }
+                            .id("thinking-indicator")
                         }
                     }
                 }
@@ -1620,6 +1622,7 @@ private struct ServerLogsSheet: View {
 
 private struct ThinkingIndicatorRow: View {
     let startDate: Date?
+    let onCancel: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1641,6 +1644,16 @@ private struct ThinkingIndicatorRow: View {
                         .foregroundStyle(.tertiary)
                 }
             }
+            Spacer()
+            Button {
+                onCancel()
+            } label: {
+                Label("Cancel", systemImage: "xmark.circle")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .help("Cancel request (Esc)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)

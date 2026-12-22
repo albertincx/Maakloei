@@ -943,6 +943,7 @@ final class AgentEngine {
             - read_file: {"path": "relative file path", "start_line": 1, "end_line": 100} — Read a file's contents (start_line and end_line are optional).
             - edit_file: {"path": "relative file path", "old_text": "exact text", "new_text": "replacement text"} — Edit a file.
             - web_search: {"query": "search query"} — Search the web for up-to-date information.
+            - spannercg_explore: {"query": "symbol or question", "repo": "optional repo name"} — Explore the SpannerCG code graph for symbols, call paths, and blast radius.
 
             CRITICAL: Never guess, invent, or hallucinate file names, directory listings, or file contents. Whenever you need to call a tool, output ONLY a <tool_call> block in this exact JSON format and stop so the app can run it and return a <tool_response>:
             <tool_call>
@@ -1149,6 +1150,21 @@ final class AgentEngine {
                     "properties": [
                         "query": ["type": "string", "description": "The search query."],
                         "max_results": ["type": "integer", "description": "Maximum number of results to return (default 5, max 10)."]
+                    ],
+                    "required": ["query"]
+                ]
+            ]
+        ],
+        [
+            "type": "function",
+            "function": [
+                "name": "spannercg_explore",
+                "description": "Query the SpannerCG code graph for symbols, call paths, blast radius, and code snippets across the current repo or another indexed repo.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "query": ["type": "string", "description": "Natural language question or symbol name to explore in the code graph."],
+                        "repo": ["type": "string", "description": "Optional repository name on the shared SpannerCG instance (no local checkout required)."]
                     ],
                     "required": ["query"]
                 ]
@@ -1380,6 +1396,36 @@ final class AgentEngine {
                 processBox: processBox
             )
 
+        case "spannercg_explore":
+            guard let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !query.isEmpty else {
+                return "Error: missing query"
+            }
+            guard let spannercgURL = Self.resolveSpannerCGURL() else {
+                return "Error: spannercg CLI not found. Install it with 'npm install -g @google-cloud/spannercg' and run 'spannercg connect' or 'spannercg setup'. See README.md for setup instructions."
+            }
+            let rootURL = URL(fileURLWithPath: workDir).resolvingSymlinksInPath().standardizedFileURL
+            var arguments = ["explore"]
+            if let repo = (args["repo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !repo.isEmpty {
+                arguments.append(contentsOf: ["--repo", repo])
+            }
+            arguments.append(query)
+            var env = ProcessInfo.processInfo.environment
+            let extraPaths = ["/opt/homebrew/bin", "/usr/local/bin", "\(FileManager.default.homeDirectoryForCurrentUser.path)/.npm-global/bin"]
+            let currentPath = env["PATH"] ?? "/usr/bin:/bin"
+            env["PATH"] = (extraPaths + [currentPath]).joined(separator: ":")
+            return Self.runBoundedProcess(
+                executableURL: spannercgURL,
+                arguments: arguments,
+                currentDirectoryURL: rootURL,
+                environment: env,
+                maxBytes: Self.maxGrepOutputBytes,
+                emptyMessage: "No results found",
+                truncationHint: "narrow your query",
+                processBox: processBox
+            )
+
         default:
             return "Unknown tool"
         }
@@ -1389,6 +1435,7 @@ final class AgentEngine {
         executableURL: URL,
         arguments: [String],
         currentDirectoryURL: URL?,
+        environment: [String: String]? = nil,
         maxBytes: Int,
         emptyMessage: String,
         truncationHint: String,
@@ -1399,6 +1446,9 @@ final class AgentEngine {
         process.arguments = arguments
         if let currentDirectoryURL {
             process.currentDirectoryURL = currentDirectoryURL
+        }
+        if let environment {
+            process.environment = environment
         }
 
         let pipe = Pipe()
@@ -1459,6 +1509,29 @@ final class AgentEngine {
             cwd.appendingPathComponent("web_tool"),
             cwd.appendingPathComponent("gui/web_tool")
         ] {
+            if fm.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func resolveSpannerCGURL() -> URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var searchDirs: [String] = []
+        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+            searchDirs.append(contentsOf: envPath.split(separator: ":").map(String.init))
+        }
+        searchDirs.append(contentsOf: [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/.npm-global/bin",
+            "\(home)/.volta/bin",
+            "/usr/bin"
+        ])
+        for dir in searchDirs {
+            let candidate = URL(fileURLWithPath: dir).appendingPathComponent("spannercg")
             if fm.isExecutableFile(atPath: candidate.path) {
                 return candidate
             }
