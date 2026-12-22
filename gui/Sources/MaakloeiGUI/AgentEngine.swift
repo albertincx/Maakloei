@@ -203,6 +203,11 @@ final class AgentEngine {
             UserDefaults.standard.set(apiKey, forKey: "maakloei.apiKey")
         }
     }
+    var useLocalToolCalls: Bool = false {
+        didSet {
+            UserDefaults.standard.set(useLocalToolCalls, forKey: "maakloei.useLocalToolCalls")
+        }
+    }
     var workDir: String
     var recentWorkDirs: [String] = []
     var models: [String] = []
@@ -276,6 +281,9 @@ final class AgentEngine {
             self.baseURL = savedURL
         }
         self.apiKey = UserDefaults.standard.string(forKey: "maakloei.apiKey") ?? ""
+        if UserDefaults.standard.object(forKey: "maakloei.useLocalToolCalls") != nil {
+            self.useLocalToolCalls = UserDefaults.standard.bool(forKey: "maakloei.useLocalToolCalls")
+        }
         self.workDir = Self.resolveInitialWorkDir()
         self.recentWorkDirs = Self.loadRecentWorkDirs(initial: self.workDir)
         self.selectedModel = UserDefaults.standard.string(forKey: "maakloei.selectedModel") ?? ""
@@ -463,19 +471,33 @@ final class AgentEngine {
         func flushPendingTools(followedByAssistant: Bool) {
             guard !pendingTools.isEmpty else { return }
             if !currentGroup.isEmpty {
-                let calls = pendingTools.map {
-                    ToolCall(
-                        id: $0.id,
-                        type: "function",
-                        function: .init(name: $0.name, arguments: $0.arguments)
-                    )
-                }
-                currentGroup.append(APIMessage(role: "assistant", content: nil, toolCalls: calls, toolCallId: nil))
-                for tool in pendingTools {
-                    let capped = tool.output.count > 8_000
-                        ? String(tool.output.prefix(8_000)) + "\n… [truncated historical tool output]"
-                        : tool.output
-                    currentGroup.append(APIMessage(role: "tool", content: capped, toolCalls: nil, toolCallId: tool.id))
+                if useLocalToolCalls {
+                    let callBlocks = pendingTools.map { tool in
+                        "<tool_call>\n{\"name\": \"\(tool.name)\", \"arguments\": \(tool.arguments.isEmpty ? "{}" : tool.arguments)}\n</tool_call>"
+                    }.joined(separator: "\n")
+                    currentGroup.append(APIMessage(role: "assistant", content: callBlocks, toolCalls: nil, toolCallId: nil))
+                    let responseBlocks = pendingTools.map { tool -> String in
+                        let capped = tool.output.count > 8_000
+                            ? String(tool.output.prefix(8_000)) + "\n… [truncated historical tool output]"
+                            : tool.output
+                        return "<tool_response name=\"\(tool.name)\">\n\(capped)\n</tool_response>"
+                    }.joined(separator: "\n")
+                    currentGroup.append(APIMessage(role: "user", content: responseBlocks, toolCalls: nil, toolCallId: nil))
+                } else {
+                    let calls = pendingTools.map {
+                        ToolCall(
+                            id: $0.id,
+                            type: "function",
+                            function: .init(name: $0.name, arguments: $0.arguments)
+                        )
+                    }
+                    currentGroup.append(APIMessage(role: "assistant", content: nil, toolCalls: calls, toolCallId: nil))
+                    for tool in pendingTools {
+                        let capped = tool.output.count > 8_000
+                            ? String(tool.output.prefix(8_000)) + "\n… [truncated historical tool output]"
+                            : tool.output
+                        currentGroup.append(APIMessage(role: "tool", content: capped, toolCalls: nil, toolCallId: tool.id))
+                    }
                 }
                 if !followedByAssistant {
                     currentGroup.append(APIMessage(role: "assistant", content: "(Interrupted.)", toolCalls: nil, toolCallId: nil))
@@ -770,6 +792,7 @@ final class AgentEngine {
         let activeModel = selectedModel
         let activeDir = workDir
         let activeAPIKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let enableLocalTools = useLocalToolCalls
         let endpoint = "\(baseURL)/v1/chat/completions"
 
         let task = Task { [weak self] in
@@ -805,12 +828,18 @@ final class AgentEngine {
                         endpoint: endpoint,
                         model: activeModel,
                         apiKey: activeAPIKey,
-                        messages: messages
+                        messages: messages,
+                        includeTools: !enableLocalTools
                     )
                     totalUsage.add(usage)
                     messages.append(msg)
 
-                    let toolCalls = msg.toolCalls ?? []
+                    let nativeToolCalls = msg.toolCalls ?? []
+                    let parsedToolCalls = (enableLocalTools && nativeToolCalls.isEmpty)
+                        ? Self.parseTextToolCalls(from: msg.content ?? "")
+                        : []
+                    let isTextBasedToolCall = !parsedToolCalls.isEmpty
+                    let toolCalls = isTextBasedToolCall ? parsedToolCalls : nativeToolCalls
                     if toolCalls.isEmpty {
                         let elapsed = Date().timeIntervalSince(start)
                         self.appendEntry(
@@ -820,6 +849,7 @@ final class AgentEngine {
                         break
                     }
 
+                    var textToolResponses: [String] = []
                     for tc in toolCalls {
                         try Task.checkCancellation()
                         self.runStates[sessionID]?.activityPhase = .runningTool(tc.function.name)
@@ -871,8 +901,17 @@ final class AgentEngine {
                             ),
                             inSession: sessionID
                         )
+                        if isTextBasedToolCall {
+                            textToolResponses.append("<tool_response name=\"\(tc.function.name)\">\n\(output)\n</tool_response>")
+                        } else {
+                            messages.append(
+                                APIMessage(role: "tool", content: output, toolCalls: nil, toolCallId: tc.id)
+                            )
+                        }
+                    }
+                    if isTextBasedToolCall && !textToolResponses.isEmpty {
                         messages.append(
-                            APIMessage(role: "tool", content: output, toolCalls: nil, toolCallId: tc.id)
+                            APIMessage(role: "user", content: textToolResponses.joined(separator: "\n"), toolCalls: nil, toolCallId: nil)
                         )
                     }
                 }
@@ -894,6 +933,23 @@ final class AgentEngine {
 
     private func loadSystemPrompt(workDir: String) -> String {
         var base = "You are a helpful coding assistant confined to the project working directory. For greetings, casual messages, or general questions that do not require inspecting project files, reply directly in plain text without calling any tools. Use web_search when the user asks for up-to-date information from the internet. Never call edit_file unless the user explicitly asks to modify code. Only when the user asks to inspect or edit project files: start with grep to locate relevant files and line numbers, after calling list_files always call grep first to find relevant symbols and line numbers before calling read_file, use read_file with start_line and end_line to read only the needed lines, if read_file fails because a path is a directory call list_files with that path, and use relative paths within the project folder only."
+        if useLocalToolCalls {
+            base += """
+
+            # Local Tools (App-Managed Tool Calling)
+            You have access to these tools executed on the user's Mac:
+            - list_files: {"path": "optional relative subdirectory"} — List files in the project folder or a subdirectory.
+            - grep: {"pattern": "text pattern"} — Search for a text pattern across project files with line numbers.
+            - read_file: {"path": "relative file path", "start_line": 1, "end_line": 100} — Read a file's contents (start_line and end_line are optional).
+            - edit_file: {"path": "relative file path", "old_text": "exact text", "new_text": "replacement text"} — Edit a file.
+            - web_search: {"query": "search query"} — Search the web for up-to-date information.
+
+            CRITICAL: Never guess, invent, or hallucinate file names, directory listings, or file contents. Whenever you need to call a tool, output ONLY a <tool_call> block in this exact JSON format and stop so the app can run it and return a <tool_response>:
+            <tool_call>
+            {"name": "list_files", "arguments": {}}
+            </tool_call>
+            """
+        }
         if case .success(let projectAgentsURL) = Self.resolveSafePath(workDir: workDir, relativePath: "AGENTS.md"),
            (try? projectAgentsURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
            let data = try? Data(contentsOf: projectAgentsURL),
@@ -911,6 +967,62 @@ final class AgentEngine {
         return base
     }
 
+    private static func parseTextToolCalls(from content: String) -> [ToolCall] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<tool_call>\s*([\s\S]*?)\s*</tool_call>"#,
+            options: [.caseInsensitive]
+        ) else {
+            return []
+        }
+        let nsContent = content as NSString
+        let matches = regex.matches(in: content, range: NSRange(location: 0, length: nsContent.length))
+        var results: [ToolCall] = []
+
+        for match in matches {
+            guard match.numberOfRanges >= 2 else { continue }
+            var body = nsContent.substring(with: match.range(at: 1))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if body.hasPrefix("```") {
+                if let firstNewline = body.firstIndex(of: "\n") {
+                    body = String(body[body.index(after: firstNewline)...])
+                }
+                if body.hasSuffix("```") {
+                    body = String(body.dropLast(3))
+                }
+                body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            guard let data = body.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let name = obj["name"] as? String,
+                  !name.isEmpty else {
+                continue
+            }
+
+            let argsString: String
+            if let str = obj["arguments"] as? String {
+                argsString = str
+            } else if let dict = obj["arguments"],
+                      JSONSerialization.isValidJSONObject(dict),
+                      let argData = try? JSONSerialization.data(withJSONObject: dict),
+                      let encoded = String(data: argData, encoding: .utf8) {
+                argsString = encoded
+            } else {
+                argsString = "{}"
+            }
+
+            results.append(
+                ToolCall(
+                    id: "app_tc_\(UUID().uuidString.prefix(8))",
+                    type: "function",
+                    function: .init(name: name, arguments: argsString)
+                )
+            )
+        }
+        return results
+    }
+
     private static let llmSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 600
@@ -922,7 +1034,8 @@ final class AgentEngine {
         endpoint: String,
         model: String,
         apiKey: String,
-        messages: [APIMessage]
+        messages: [APIMessage],
+        includeTools: Bool
     ) async throws -> (APIMessage, Usage?) {
         guard let url = URL(string: endpoint) else {
             throw URLError(.badURL)
@@ -930,9 +1043,11 @@ final class AgentEngine {
 
         var payload: [String: Any] = [
             "messages": try JSONSerialization.jsonObject(with: JSONEncoder().encode(messages)),
-            "tools": toolDefinitions,
             "max_tokens": 4096
         ]
+        if includeTools {
+            payload["tools"] = toolDefinitions
+        }
         if !model.isEmpty {
             payload["model"] = model
         }

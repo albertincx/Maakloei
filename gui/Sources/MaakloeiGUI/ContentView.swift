@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var showChatsSidebar: Bool = false
     @State private var showServerLogs: Bool = false
     @AppStorage("maakloei.hideWelcomeMessage") private var hideWelcomeMessage: Bool = false
+    @AppStorage("maakloei.proxyMaxToolChars") private var proxyMaxToolChars: String = "8000"
     @State private var showWelcomeSheet: Bool = false
     @StateObject private var audioRecorder: AudioRecorder = AudioRecorder()
     @State private var recordingFileName: String? = nil
@@ -18,6 +19,10 @@ struct ContentView: View {
     @State private var rapidModelsError: String?
     @State private var copiedRapidModel: String?
     @State private var copiedProxyCmd: Bool = false
+    @State private var isRapidProxyRunning: Bool? = nil
+    @State private var isSelectingMessages: Bool = false
+    @State private var selectedEntryIDs: Set<UUID> = []
+    @State private var copiedSelectedMessages: Bool = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -28,6 +33,10 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 topBar
                 Divider()
+                if isSelectingMessages {
+                    selectionBar
+                    Divider()
+                }
                 chatArea
                 Divider()
                 ComposerBar(
@@ -52,6 +61,10 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showWelcomeSheet) {
             WelcomeSheet(hideWelcomeMessage: $hideWelcomeMessage)
+        }
+        .onChange(of: engine.activeSessionID) { _, _ in
+            isSelectingMessages = false
+            selectedEntryIDs.removeAll()
         }
         .onAppear {
             if !hideWelcomeMessage {
@@ -240,6 +253,21 @@ struct ContentView: View {
             }
 
             Button {
+                if isSelectingMessages {
+                    isSelectingMessages = false
+                    selectedEntryIDs.removeAll()
+                } else {
+                    isSelectingMessages = true
+                }
+            } label: {
+                Image(systemName: isSelectingMessages ? "checkmark.circle.fill" : "checkmark.circle")
+            }
+            .disabled(engine.entries.isEmpty && !isSelectingMessages)
+            .help(isSelectingMessages ? "Exit message selection" : "Select messages to copy")
+
+            Button {
+                isSelectingMessages = false
+                selectedEntryIDs.removeAll()
                 engine.clearChat()
             } label: {
                 Image(systemName: "trash")
@@ -347,12 +375,39 @@ struct ContentView: View {
                     SecureField("API Key (optional)", text: $engine.apiKey)
                         .textFieldStyle(.roundedBorder)
 
+                    Toggle("Use tool call by this app", isOn: $engine.useLocalToolCalls)
+                        .toggleStyle(.checkbox)
+                        .help("Handle tool calling via prompt (<tool_call>) in this app for remote servers/models that don't support OpenAI native tools.")
+
                     HStack(spacing: 4) {
                         Text("Fast server for MacBook:")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Link("rapidmlx.com", destination: URL(string: "https://rapidmlx.com")!)
                             .font(.caption)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Max tool chars:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("8000", text: $proxyMaxToolChars)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 80)
+                            .help("Value passed to --max-tool-chars when copying the proxy command")
+                        Spacer()
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(isRapidProxyRunning == true ? Color.green : (isRapidProxyRunning == false ? Color.gray : Color.orange))
+                                .frame(width: 7, height: 7)
+                            Text(
+                                isRapidProxyRunning == true
+                                    ? "Proxy running (:8081)"
+                                    : (isRapidProxyRunning == false ? "Proxy stopped" : "Checking proxy…")
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
                     }
 
                     HStack {
@@ -445,10 +500,43 @@ struct ContentView: View {
                         .frame(height: min(CGFloat(rapidModels.count) * 38 + 8, 200))
                     }
                 }
+
+                Divider()
+
+                HStack {
+                    Button {
+                        showSettings = false
+                        DispatchQueue.main.async {
+                            showWelcomeSheet = true
+                        }
+                    } label: {
+                        Label("Show Welcome Message", systemImage: "hand.wave")
+                    }
+                    Spacer()
+                }
             }
             .padding(16)
         }
         .frame(width: 460)
+        .task {
+            await checkRapidMLXProxyStatus()
+        }
+    }
+
+    private func checkRapidMLXProxyStatus() async {
+        isRapidProxyRunning = nil
+        guard let url = URL(string: "http://127.0.0.1:8081/v1/models") else {
+            isRapidProxyRunning = false
+            return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 1.5
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            isRapidProxyRunning = (response as? HTTPURLResponse) != nil
+        } catch {
+            isRapidProxyRunning = false
+        }
     }
 
     private func connectToServer() {
@@ -489,7 +577,19 @@ struct ContentView: View {
             .deletingLastPathComponent().path ?? sourceRoot.path
 
         let escapedDir = proxyDir.replacingOccurrences(of: "'", with: "'\\''")
-        return "cd '\(escapedDir)' && python3 rapid-mlx-proxy.py --port 8081 --upstream http://127.0.0.1:8000 --max-tool-chars 8000"
+        let trimmedChars = proxyMaxToolChars.trimmingCharacters(in: .whitespacesAndNewlines)
+        let maxToolChars = Int(trimmedChars).flatMap { $0 > 0 ? $0 : nil } ?? 8000
+        var upstream = connectURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if upstream.isEmpty {
+            upstream = engine.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        while upstream.hasSuffix("/") {
+            upstream.removeLast()
+        }
+        if upstream.isEmpty {
+            upstream = "http://127.0.0.1:8000"
+        }
+        return "cd '\(escapedDir)' && python3 rapid-mlx-proxy.py --port 8081 --upstream \(upstream) --max-tool-chars \(maxToolChars)"
     }
 
     private func runRapidMLXProxyInTerminal() {
@@ -594,6 +694,100 @@ struct ContentView: View {
         }
     }
 
+    private var selectionBar: some View {
+        HStack(spacing: 10) {
+            Text("\(selectedEntryIDs.count) selected")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            Button(selectedEntryIDs.count == engine.entries.count && !engine.entries.isEmpty ? "Deselect All" : "Select All") {
+                if selectedEntryIDs.count == engine.entries.count {
+                    selectedEntryIDs.removeAll()
+                } else {
+                    selectedEntryIDs = Set(engine.entries.map(\.id))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(engine.entries.isEmpty)
+
+            Spacer()
+
+            Button {
+                copySelectedMessages()
+            } label: {
+                Label(
+                    copiedSelectedMessages ? "Copied" : "Copy Selected",
+                    systemImage: copiedSelectedMessages ? "checkmark" : "doc.on.doc"
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(selectedEntryIDs.isEmpty)
+
+            Button("Done") {
+                isSelectingMessages = false
+                selectedEntryIDs.removeAll()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private func copySelectedMessages() {
+        let selected = engine.entries.filter { selectedEntryIDs.contains($0.id) }
+        guard !selected.isEmpty else { return }
+
+        let combined: String
+        if selected.count == 1, let only = selected.first {
+            combined = Self.plainText(for: only)
+        } else {
+            combined = selected.map { Self.labeledText(for: $0) }.joined(separator: "\n\n")
+        }
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(combined, forType: .string)
+        copiedSelectedMessages = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            copiedSelectedMessages = false
+        }
+    }
+
+    private static func plainText(for entry: ChatEntry) -> String {
+        switch entry.kind {
+        case .user(let text):
+            return text
+        case .assistant(let text, _, _):
+            return text
+        case .tool(let name, let arguments, let output, _, _):
+            var parts = ["Tool: \(name)"]
+            if !arguments.isEmpty { parts.append("Arguments: \(arguments)") }
+            if !output.isEmpty { parts.append(output) }
+            return parts.joined(separator: "\n")
+        case .status(let message, _):
+            return message
+        }
+    }
+
+    private static func labeledText(for entry: ChatEntry) -> String {
+        switch entry.kind {
+        case .user(let text):
+            return "User:\n\(text)"
+        case .assistant(let text, _, _):
+            return "Assistant:\n\(text)"
+        case .tool(let name, let arguments, let output, _, _):
+            var parts = ["Tool (\(name)):"]
+            if !arguments.isEmpty { parts.append("Arguments: \(arguments)") }
+            if !output.isEmpty { parts.append(output) }
+            return parts.joined(separator: "\n")
+        case .status(let message, _):
+            return "Status:\n\(message)"
+        }
+    }
+
     private var chatArea: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -621,9 +815,42 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity)
                         }
                         ForEach(engine.entries) { entry in
-                            EntryRow(entry: entry) {
-                                engine.deleteEntry(id: entry.id)
+                            let isSelected = selectedEntryIDs.contains(entry.id)
+                            HStack(alignment: .top, spacing: 8) {
+                                if isSelectingMessages {
+                                    Button {
+                                        if isSelected {
+                                            selectedEntryIDs.remove(entry.id)
+                                        } else {
+                                            selectedEntryIDs.insert(entry.id)
+                                        }
+                                    } label: {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(.top, 8)
+                                }
+                                EntryRow(
+                                    entry: entry,
+                                    onSelect: {
+                                        isSelectingMessages = true
+                                        selectedEntryIDs.insert(entry.id)
+                                    },
+                                    onDelete: {
+                                        selectedEntryIDs.remove(entry.id)
+                                        engine.deleteEntry(id: entry.id)
+                                    }
+                                )
                             }
+                            .padding(isSelectingMessages ? 4 : 0)
+                            .background(
+                                isSelectingMessages && isSelected
+                                    ? Color.accentColor.opacity(0.08)
+                                    : Color.clear
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
                             .id(entry.id)
                         }
                         if engine.isRunning && engine.activityPhase == .thinking {
@@ -676,11 +903,13 @@ struct ContentView: View {
 
 private struct EntryRow: View {
     let entry: ChatEntry
+    let onSelect: () -> Void
     let onDelete: () -> Void
     @State private var expandedTool: Bool
 
-    init(entry: ChatEntry, onDelete: @escaping () -> Void) {
+    init(entry: ChatEntry, onSelect: @escaping () -> Void, onDelete: @escaping () -> Void) {
         self.entry = entry
+        self.onSelect = onSelect
         self.onDelete = onDelete
         if case .tool(let name, _, _, _, _) = entry.kind, name == "edit_file" {
             _expandedTool = State(initialValue: true)
@@ -713,7 +942,7 @@ private struct EntryRow: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                         CopyButton(text: text)
-                        MessageMenuButton(onDelete: onDelete)
+                        MessageMenuButton(onSelect: onSelect, onDelete: onDelete)
                     }
                     .padding(.trailing, 4)
                 }
@@ -749,7 +978,7 @@ private struct EntryRow: View {
                     }
 
                     CopyButton(text: text)
-                    MessageMenuButton(onDelete: onDelete)
+                    MessageMenuButton(onSelect: onSelect, onDelete: onDelete)
                 }
                 .padding(.leading, 4)
             }
@@ -836,7 +1065,7 @@ private struct EntryRow: View {
                         expandedTool.toggle()
                     }
 
-                    MessageMenuButton(onDelete: onDelete)
+                    MessageMenuButton(onSelect: onSelect, onDelete: onDelete)
                 }
 
                 if expandedTool {
@@ -896,7 +1125,7 @@ private struct EntryRow: View {
                     .foregroundStyle(isError ? .red : .secondary)
                     .textSelection(.enabled)
                 CopyButton(text: message)
-                MessageMenuButton(onDelete: onDelete)
+                MessageMenuButton(onSelect: onSelect, onDelete: onDelete)
             }
             .padding(.horizontal, 4)
         }
@@ -904,11 +1133,18 @@ private struct EntryRow: View {
 }
 
 private struct MessageMenuButton: View {
+    let onSelect: () -> Void
     let onDelete: () -> Void
     @State private var showDeleteConfirm = false
 
     var body: some View {
         Menu {
+            Button {
+                onSelect()
+            } label: {
+                Label("Select", systemImage: "checkmark.circle")
+            }
+            Divider()
             Button(role: .destructive) {
                 showDeleteConfirm = true
             } label: {

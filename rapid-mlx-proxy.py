@@ -111,7 +111,11 @@ def sanitize_payload(
         for msg in messages:
             if not isinstance(msg, dict) or "content" not in msg:
                 continue
-            if msg.get("role") == "tool":
+            if msg.get("role") == "tool" or (
+                msg.get("role") == "user"
+                and isinstance(msg["content"], str)
+                and "<tool_response" in msg["content"]
+            ):
                 total_tools += 1
             elif isinstance(msg["content"], list):
                 for part in msg["content"]:
@@ -125,7 +129,11 @@ def sanitize_payload(
             if not isinstance(msg, dict) or "content" not in msg:
                 continue
             role = msg.get("role", "")
-            if role == "tool":
+            if role == "tool" or (
+                role == "user"
+                and isinstance(msg["content"], str)
+                and "<tool_response" in msg["content"]
+            ):
                 is_old = tool_idx < cutoff
                 tool_idx += 1
                 limit = old_tool_chars if is_old else max_tool_chars
