@@ -192,6 +192,9 @@ def make_handler(
     keep_recent_tools: int = 10,
     old_tool_chars: int = 400,
     compact_batch: int = 10,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
 ):
     parsed = urllib.parse.urlsplit(upstream_url)
     upstream_scheme = parsed.scheme or "http"
@@ -261,8 +264,26 @@ def make_handler(
                             old_tool_chars=old_tool_chars,
                             compact_batch=compact_batch,
                         )
-                        if stats:
+                        modified = False
+                        if any(k in payload for k in ("messages", "input", "prompt")):
+                            if temperature is not None:
+                                payload["temperature"] = temperature
+                                modified = True
+                            if top_p is not None:
+                                payload["top_p"] = top_p
+                                modified = True
+                            if top_k is not None:
+                                payload["top_k"] = top_k
+                                modified = True
+                            sys.stderr.write(
+                                f"[proxy] sampling params -> "
+                                f"temperature: {payload.get('temperature')}, "
+                                f"top_p: {payload.get('top_p')}, "
+                                f"top_k: {payload.get('top_k')}\n"
+                            )
+                        if stats or modified:
                             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                        if stats:
                             grouped: dict[str, list[int]] = {}
                             for lbl, orig, new in stats:
                                 entry = grouped.setdefault(lbl, [0, 0, 0])
@@ -365,6 +386,9 @@ def main() -> None:
     parser.add_argument("--keep-recent-tools", type=int, default=int(os.getenv("KEEP_RECENT_TOOLS", "10")))
     parser.add_argument("--old-tool-chars", type=int, default=int(os.getenv("OLD_TOOL_CHARS", "400")))
     parser.add_argument("--compact-batch", type=int, default=int(os.getenv("COMPACT_BATCH", "10")))
+    parser.add_argument("--temperature", type=float, default=(float(os.environ["PROXY_TEMPERATURE"]) if os.getenv("PROXY_TEMPERATURE") else None))
+    parser.add_argument("--top-p", type=float, default=(float(os.environ["PROXY_TOP_P"]) if os.getenv("PROXY_TOP_P") else None))
+    parser.add_argument("--top-k", type=int, default=(int(os.environ["PROXY_TOP_K"]) if os.getenv("PROXY_TOP_K") else None))
     parser.add_argument("--timeout", type=float, default=float(os.getenv("PROXY_TIMEOUT", "600")))
     args = parser.parse_args()
 
@@ -376,13 +400,24 @@ def main() -> None:
         keep_recent_tools=args.keep_recent_tools,
         old_tool_chars=args.old_tool_chars,
         compact_batch=args.compact_batch,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
     )
     server = ThreadingHTTPServer((args.host, args.port), handler)
+    sampling_parts = []
+    if args.temperature is not None:
+        sampling_parts.append(f"temperature={args.temperature}")
+    if args.top_p is not None:
+        sampling_parts.append(f"top_p={args.top_p}")
+    if args.top_k is not None:
+        sampling_parts.append(f"top_k={args.top_k}")
+    sampling_info = (", " + ", ".join(sampling_parts)) if sampling_parts else ""
     sys.stderr.write(
         f"[proxy] listening on http://{args.host}:{args.port} -> {args.upstream} "
         f"(max_tool_chars={args.max_tool_chars}, max_msg_chars={args.max_msg_chars}, "
         f"keep_recent_tools={args.keep_recent_tools}, old_tool_chars={args.old_tool_chars}, "
-        f"compact_batch={args.compact_batch})\n"
+        f"compact_batch={args.compact_batch}{sampling_info})\n"
     )
     try:
         server.serve_forever()

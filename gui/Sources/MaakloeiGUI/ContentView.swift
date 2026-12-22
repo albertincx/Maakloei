@@ -9,6 +9,9 @@ struct ContentView: View {
     @State private var showServerLogs: Bool = false
     @AppStorage("maakloei.hideWelcomeMessage") private var hideWelcomeMessage: Bool = false
     @AppStorage("maakloei.proxyMaxToolChars") private var proxyMaxToolChars: String = "8000"
+    @AppStorage("maakloei.proxyTemperature") private var proxyTemperature: String = ""
+    @AppStorage("maakloei.proxyTopP") private var proxyTopP: String = ""
+    @AppStorage("maakloei.proxyTopK") private var proxyTopK: String = ""
     @State private var showWelcomeSheet: Bool = false
     @StateObject private var audioRecorder: AudioRecorder = AudioRecorder()
     @State private var recordingFileName: String? = nil
@@ -410,6 +413,32 @@ struct ContentView: View {
                         }
                     }
 
+                    HStack(spacing: 8) {
+                        Text("Temp:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("1.0", text: $proxyTemperature)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 56)
+                            .help("Optional --temperature override for rapid-mlx-proxy.py (e.g. 1.0)")
+
+                        Text("Top-p:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("0.95", text: $proxyTopP)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 56)
+                            .help("Optional --top-p override for rapid-mlx-proxy.py (e.g. 0.95)")
+
+                        Text("Top-k:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("64", text: $proxyTopK)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 56)
+                            .help("Optional --top-k override for rapid-mlx-proxy.py (e.g. 64)")
+                    }
+
                     HStack {
                         // Hidden: Button {
                         //     runRapidMLXProxyInTerminal()
@@ -589,7 +618,17 @@ struct ContentView: View {
         if upstream.isEmpty {
             upstream = "http://127.0.0.1:8000"
         }
-        return "cd '\(escapedDir)' && python3 rapid-mlx-proxy.py --port 8081 --upstream \(upstream) --max-tool-chars \(maxToolChars)"
+        var cmd = "cd '\(escapedDir)' && python3 rapid-mlx-proxy.py --port 8081 --upstream \(upstream) --max-tool-chars \(maxToolChars)"
+        if let temp = Double(proxyTemperature.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            cmd += " --temperature \(temp)"
+        }
+        if let topP = Double(proxyTopP.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            cmd += " --top-p \(topP)"
+        }
+        if let topK = Int(proxyTopK.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            cmd += " --top-k \(topK)"
+        }
+        return cmd
     }
 
     private func runRapidMLXProxyInTerminal() {
