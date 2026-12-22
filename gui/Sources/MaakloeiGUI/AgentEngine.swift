@@ -994,8 +994,7 @@ final class AgentEngine {
                 body = body.trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
-            guard let data = body.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard let obj = parseToolCallJSON(body),
                   let name = obj["name"] as? String,
                   !name.isEmpty else {
                 continue
@@ -1022,6 +1021,60 @@ final class AgentEngine {
             )
         }
         return results
+    }
+
+    private static func parseToolCallJSON(_ body: String) -> [String: Any]? {
+        if let data = body.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+
+        // Repair common LLM JSON typos inside <tool_call> (trailing commas, missing closing braces/brackets).
+        var repaired = body.replacingOccurrences(
+            of: #",\s*([}\]])"#,
+            with: "$1",
+            options: .regularExpression
+        )
+
+        var stack: [Character] = []
+        var inString = false
+        var escaped = false
+        for ch in repaired {
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                continue
+            }
+            switch ch {
+            case "\"":
+                inString = true
+            case "{":
+                stack.append("}")
+            case "[":
+                stack.append("]")
+            case "}", "]":
+                if stack.last == ch {
+                    stack.removeLast()
+                }
+            default:
+                break
+            }
+        }
+
+        if !stack.isEmpty {
+            repaired.append(contentsOf: stack.reversed())
+        }
+
+        guard let repairedData = repaired.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: repairedData) as? [String: Any] else {
+            return nil
+        }
+        return obj
     }
 
     private static let llmSession: URLSession = {
