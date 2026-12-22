@@ -943,7 +943,7 @@ final class AgentEngine {
             - read_file: {"path": "relative file path", "start_line": 1, "end_line": 100} — Read a file's contents (start_line and end_line are optional).
             - edit_file: {"path": "relative file path", "old_text": "exact text", "new_text": "replacement text"} — Edit a file.
             - web_search: {"query": "search query"} — Search the web for up-to-date information.
-            - spannercg_explore: {"query": "symbol or question", "repo": "optional repo name"} — Explore the SpannerCG code graph for symbols, call paths, and blast radius.
+            - spannercg_explore: {"query": "symbol or question"} — Explore the SpannerCG code graph for symbols, call paths, and blast radius in the current project (omit "repo" for the local project; only pass "repo" for a different repo on a shared instance).
 
             CRITICAL: Never guess, invent, or hallucinate file names, directory listings, or file contents. Whenever you need to call a tool, output ONLY a <tool_call> block in this exact JSON format and stop so the app can run it and return a <tool_response>:
             <tool_call>
@@ -1164,7 +1164,7 @@ final class AgentEngine {
                     "type": "object",
                     "properties": [
                         "query": ["type": "string", "description": "Natural language question or symbol name to explore in the code graph."],
-                        "repo": ["type": "string", "description": "Optional repository name on the shared SpannerCG instance (no local checkout required)."]
+                        "repo": ["type": "string", "description": "Optional. Omit for the current local project. Only set when querying a different repository on a shared SpannerCG instance."]
                     ],
                     "required": ["query"]
                 ]
@@ -1407,7 +1407,9 @@ final class AgentEngine {
             let rootURL = URL(fileURLWithPath: workDir).resolvingSymlinksInPath().standardizedFileURL
             var arguments = ["explore"]
             if let repo = (args["repo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !repo.isEmpty {
+               !repo.isEmpty,
+               repo != ".",
+               repo != rootURL.lastPathComponent {
                 arguments.append(contentsOf: ["--repo", repo])
             }
             arguments.append(query)

@@ -73,7 +73,9 @@ Maakloei includes a `spannercg_explore` tool powered by [SpannerCG](https://gith
    *(Optional: pass `--scip path/to/index.scip` to `spannercg index` for compiler-verified cross-references.)*
 
 4. **Use in Maakloei**:
-   Once `spannercg` is installed and configured, rebuild the macOS app (`cd gui && ./build.sh`) and open your indexed project folder. The agent can then call `spannercg_explore` with a `query` (and optional `repo` name for cross-repo lookups).
+   Once `spannercg` is installed and configured, rebuild the macOS app (`cd gui && ./build.sh`) and open your indexed project folder. The agent can then call `spannercg_explore` with a `query`.
+   - For the current local project, omit `repo` (works with local indexing without a shared instance).
+   - For cross-repo queries (`repo` parameter), bind to a shared instance via `spannercg setup`, `spannercg connect`, or set `SPANNERCG_SPANNER_INSTANCE` / `SPANNERCG_SPANNER_BACKEND=omni`.
 
 ## Project Structure
 
