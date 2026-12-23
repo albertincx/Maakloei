@@ -795,10 +795,20 @@ final class AgentEngine {
         let enableLocalTools = useLocalToolCalls
         let endpoint = "\(baseURL)/v1/chat/completions"
 
+        let systemRules = messages
+            .filter { $0.role == "system" }
+            .compactMap { $0.content }
+            .joined(separator: "\n\n")
+        if !systemRules.isEmpty {
+            AppLogger.info("Rules sent to model (\(activeModel)):\n\(systemRules)")
+        }
+
         let task = Task { [weak self] in
             guard let self else { return }
             var totalUsage = Usage()
             var activeToolMeta: (id: UUID, name: String, arguments: String, start: Date)?
+            var emptyToolRetries = 0
+            let maxEmptyToolRetries = 2
 
             defer {
                 self.runStates.removeValue(forKey: sessionID)
@@ -835,19 +845,34 @@ final class AgentEngine {
                     messages.append(msg)
 
                     let nativeToolCalls = msg.toolCalls ?? []
-                    let parsedToolCalls = (enableLocalTools && nativeToolCalls.isEmpty)
+                    let parsedToolCalls = nativeToolCalls.isEmpty
                         ? Self.parseTextToolCalls(from: msg.content ?? "")
                         : []
                     let isTextBasedToolCall = !parsedToolCalls.isEmpty
                     let toolCalls = isTextBasedToolCall ? parsedToolCalls : nativeToolCalls
                     if toolCalls.isEmpty {
+                        let content = msg.content ?? ""
+                        if Self.isEmptyOrMalformedToolResponse(content), emptyToolRetries < maxEmptyToolRetries {
+                            emptyToolRetries += 1
+                            AppLogger.error("Empty or unparsed tool call response from model; retrying (\(emptyToolRetries)/\(maxEmptyToolRetries)).")
+                            messages.append(
+                                APIMessage(
+                                    role: "user",
+                                    content: "Your previous response was empty or contained an incomplete/unparsed tool call. Please retry: either call a valid tool with a function name and JSON arguments, or answer directly in plain text.",
+                                    toolCalls: nil,
+                                    toolCallId: nil
+                                )
+                            )
+                            continue
+                        }
                         let elapsed = Date().timeIntervalSince(start)
                         self.appendEntry(
-                            ChatEntry(kind: .assistant(text: msg.content ?? "", elapsed: elapsed, usage: totalUsage)),
+                            ChatEntry(kind: .assistant(text: content, elapsed: elapsed, usage: totalUsage)),
                             toSession: sessionID
                         )
                         break
                     }
+                    emptyToolRetries = 0
 
                     var textToolResponses: [String] = []
                     for tc in toolCalls {
@@ -968,6 +993,24 @@ final class AgentEngine {
         return base
     }
 
+    private static func isEmptyOrMalformedToolResponse(_ content: String) -> Bool {
+        if content.range(of: "<tool_call", options: .caseInsensitive) != nil {
+            return true
+        }
+        var stripped = content
+        if let thinkRegex = try? NSRegularExpression(
+            pattern: #"<think>[\s\S]*?</think>"#,
+            options: [.caseInsensitive]
+        ) {
+            let range = NSRange(location: 0, length: (stripped as NSString).length)
+            stripped = thinkRegex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
+        }
+        if let unclosedThink = stripped.range(of: "<think>", options: .caseInsensitive) {
+            stripped = String(stripped[..<unclosedThink.lowerBound])
+        }
+        return stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private static func parseTextToolCalls(from content: String) -> [ToolCall] {
         guard let regex = try? NSRegularExpression(
             pattern: #"<tool_call>\s*([\s\S]*?)\s*</tool_call>"#,
@@ -1020,7 +1063,151 @@ final class AgentEngine {
                 )
             )
         }
+        if !results.isEmpty {
+            return results
+        }
+        return parseBareFunctionToolCalls(from: content)
+    }
+
+    private static let knownToolPrimaryParam: [String: String] = [
+        "grep": "pattern",
+        "list_files": "path",
+        "read_file": "path",
+        "web_search": "query",
+        "spannercg_explore": "query"
+    ]
+
+    private static let knownToolNames: Set<String> = [
+        "grep", "list_files", "read_file", "edit_file", "web_search", "spannercg_explore"
+    ]
+
+    private static func stripThinkBlocks(from content: String) -> String {
+        var stripped = content
+        if let thinkRegex = try? NSRegularExpression(
+            pattern: #"<think>[\s\S]*?</think>"#,
+            options: [.caseInsensitive]
+        ) {
+            let range = NSRange(location: 0, length: (stripped as NSString).length)
+            stripped = thinkRegex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
+        }
+        if let unclosedThink = stripped.range(of: "<think>", options: .caseInsensitive) {
+            stripped = String(stripped[..<unclosedThink.lowerBound])
+        }
+        return stripped
+    }
+
+    private static func parseBareFunctionToolCalls(from content: String) -> [ToolCall] {
+        var text = stripThinkBlocks(from: content).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
+
+        // Unwrap a single fenced code block if the entire visible response is fenced.
+        if text.hasPrefix("```") {
+            if let firstNewline = text.firstIndex(of: "\n") {
+                text = String(text[text.index(after: firstNewline)...])
+            }
+            if text.hasSuffix("```") {
+                text = String(text.dropLast(3))
+            }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Unwrap inline backticks if the entire response is wrapped like `list_files()`.
+        if text.hasPrefix("`") && text.hasSuffix("`") && text.count >= 2 {
+            text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return [] }
+
+        guard let callRegex = try? NSRegularExpression(
+            pattern: #"^([a-zA-Z_][a-zA-Z0-9_]*)\(([\s\S]*)\)$"#
+        ) else {
+            return []
+        }
+
+        var results: [ToolCall] = []
+        for line in lines {
+            let nsLine = line as NSString
+            guard let match = callRegex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)),
+                  match.numberOfRanges >= 3 else {
+                // Only treat as bare tool calls if every non-empty line is a valid known tool call.
+                return []
+            }
+            let name = nsLine.substring(with: match.range(at: 1))
+            guard knownToolNames.contains(name) else {
+                return []
+            }
+            let rawArgs = nsLine.substring(with: match.range(at: 2))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let argsJSON = parseBareCallArguments(rawArgs, toolName: name) else {
+                return []
+            }
+            results.append(
+                ToolCall(
+                    id: "app_tc_\(UUID().uuidString.prefix(8))",
+                    type: "function",
+                    function: .init(name: name, arguments: argsJSON)
+                )
+            )
+        }
         return results
+    }
+
+    private static func parseBareCallArguments(_ rawArgs: String, toolName: String) -> String? {
+        if rawArgs.isEmpty {
+            return "{}"
+        }
+        if rawArgs.hasPrefix("{"), let obj = parseToolCallJSON(rawArgs),
+           JSONSerialization.isValidJSONObject(obj),
+           let data = try? JSONSerialization.data(withJSONObject: obj),
+           let encoded = String(data: data, encoding: .utf8) {
+            return encoded
+        }
+
+        var dict: [String: Any] = [:]
+        // Try keyword arguments: key="value", key='value', key=123, key=true
+        if let kwRegex = try? NSRegularExpression(
+            pattern: #"([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(-?\d+)|(true|false))"#
+        ) {
+            let nsArgs = rawArgs as NSString
+            let matches = kwRegex.matches(in: rawArgs, range: NSRange(location: 0, length: nsArgs.length))
+            if !matches.isEmpty {
+                for m in matches {
+                    let key = nsArgs.substring(with: m.range(at: 1))
+                    if m.range(at: 2).location != NSNotFound {
+                        dict[key] = nsArgs.substring(with: m.range(at: 2))
+                    } else if m.range(at: 3).location != NSNotFound {
+                        dict[key] = nsArgs.substring(with: m.range(at: 3))
+                    } else if m.range(at: 4).location != NSNotFound,
+                              let intVal = Int(nsArgs.substring(with: m.range(at: 4))) {
+                        dict[key] = intVal
+                    } else if m.range(at: 5).location != NSNotFound {
+                        dict[key] = (nsArgs.substring(with: m.range(at: 5)) == "true")
+                    }
+                }
+            }
+        }
+
+        // Fallback: single positional string argument, e.g. grep("foo") or list_files("src")
+        if dict.isEmpty, let primary = knownToolPrimaryParam[toolName] {
+            if (rawArgs.hasPrefix("\"") && rawArgs.hasSuffix("\"")) ||
+               (rawArgs.hasPrefix("'") && rawArgs.hasSuffix("'")),
+               rawArgs.count >= 2 {
+                dict[primary] = String(rawArgs.dropFirst().dropLast())
+            } else {
+                return nil
+            }
+        }
+
+        guard !dict.isEmpty,
+              JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let encoded = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return encoded
     }
 
     private static func parseToolCallJSON(_ body: String) -> [String: Any]? {

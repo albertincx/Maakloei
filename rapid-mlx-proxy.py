@@ -206,7 +206,18 @@ def make_handler(
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            sys.stderr.write(f"[proxy] {self.address_string()} {fmt % args}\n")
+            client = f"{self.client_address[0]}:{self.client_address[1]}" if self.client_address else self.address_string()
+            ua = self.headers.get("User-Agent", "-") if self.headers else "-"
+            origin = self.headers.get("Origin", "-") if self.headers else "-"
+            referer = self.headers.get("Referer", "-") if self.headers else "-"
+            xff = self.headers.get("X-Forwarded-For", "-") if self.headers else "-"
+            host = self.headers.get("Host", "-") if self.headers else "-"
+            auth_raw = self.headers.get("Authorization", "") if self.headers else ""
+            auth_info = auth_raw.split(" ", 1)[0] if auth_raw else "-"
+            sys.stderr.write(
+                f"[proxy] {client} {fmt % args} | ua={ua!r} host={host!r} origin={origin!r} "
+                f"referer={referer!r} xff={xff!r} auth={auth_info}\n"
+            )
 
         def _read_body(self) -> bytes | None:
             transfer_enc = self.headers.get("Transfer-Encoding", "").lower()

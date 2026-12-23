@@ -1633,6 +1633,20 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
+    def _log_client_info(self, tag: str = "REQ") -> None:
+        client = f"{self.client_address[0]}:{self.client_address[1]}" if self.client_address else "-"
+        ua = self.headers.get("User-Agent", "-") if self.headers else "-"
+        origin = self.headers.get("Origin", "-") if self.headers else "-"
+        referer = self.headers.get("Referer", "-") if self.headers else "-"
+        xff = self.headers.get("X-Forwarded-For", "-") if self.headers else "-"
+        host = self.headers.get("Host", "-") if self.headers else "-"
+        auth_raw = self.headers.get("Authorization", "") if self.headers else ""
+        auth_info = auth_raw.split(" ", 1)[0] if auth_raw else "-"
+        log_proxy(
+            f"{tag} {self.command} {self.path} from {client} | "
+            f"ua={ua!r} host={host!r} origin={origin!r} referer={referer!r} xff={xff!r} auth={auth_info}"
+        )
+
     def _send_json(self, status: int, payload: dict) -> None:
         data = json.dumps(payload).encode("utf-8")
         self.send_response(status)
@@ -1762,6 +1776,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             return
 
         if not self.path.startswith("/v1/"):
+            self._log_client_info("404")
             self.send_error(404, "Not Found")
             return
         if not self._check_auth():
