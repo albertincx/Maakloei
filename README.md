@@ -4,6 +4,8 @@
 
 Maakloei is a lightweight, local-first coding agent for Apple Silicon (macOS). It combines a lazy-loading MLX OpenAI-compatible proxy and a native SwiftUI desktop app — running 100% locally with zero cloud dependencies.
 
+![Maakloei Screenshot](screenshots/screen.png)
+
 ## Features
 
 - **Lazy MLX Proxy + Built-in Web GUI (`mlx-lazy-proxy.py`)**: Starts `mlx_lm.server` on demand, automatically unloads the model after idle timeout (default 5 minutes) to free Unified Memory, caps KV cache size, queues Metal inference requests safely, and serves a zero-dependency Web GUI at `http://127.0.0.1:8082/` from the same single Python file.
