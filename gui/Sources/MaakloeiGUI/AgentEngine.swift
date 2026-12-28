@@ -743,11 +743,28 @@ final class AgentEngine {
         runStates.removeValue(forKey: id)
     }
 
+    nonisolated static func apiEndpoint(baseURL: String, path: String) -> String {
+        var cleaned = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        var cleanPath = path
+        while cleanPath.hasPrefix("/") {
+            cleanPath.removeFirst()
+        }
+        let lower = cleaned.lowercased()
+        let hasVersionedPath =
+            lower.hasSuffix("/v1")
+            || lower.hasSuffix("/v1beta/openai")
+            || lower.hasSuffix("/openai")
+        return hasVersionedPath ? "\(cleaned)/\(cleanPath)" : "\(cleaned)/v1/\(cleanPath)"
+    }
+
     func fetchModels() async {
         isLoadingModels = true
         defer { isLoadingModels = false }
 
-        guard let url = URL(string: "\(baseURL)/v1/models") else { return }
+        guard let url = URL(string: Self.apiEndpoint(baseURL: baseURL, path: "models")) else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -793,7 +810,7 @@ final class AgentEngine {
         let activeDir = workDir
         let activeAPIKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let enableLocalTools = useLocalToolCalls
-        let endpoint = "\(baseURL)/v1/chat/completions"
+        let endpoint = Self.apiEndpoint(baseURL: baseURL, path: "chat/completions")
 
         let systemRules = messages
             .filter { $0.role == "system" }
@@ -957,7 +974,15 @@ final class AgentEngine {
     }
 
     private func loadSystemPrompt(workDir: String) -> String {
-        var base = "You are a helpful coding assistant confined to the project working directory. For greetings, casual messages, or general questions that do not require inspecting project files, reply directly in plain text without calling any tools. Use web_search when the user asks for up-to-date information from the internet. Never call edit_file unless the user explicitly asks to modify code. Only when the user asks to inspect or edit project files: start with grep to locate relevant files and line numbers, after calling list_files always call grep first to find relevant symbols and line numbers before calling read_file, use read_file with start_line and end_line to read only the needed lines, if read_file fails because a path is a directory call list_files with that path, and use relative paths within the project folder only."
+        var base = """
+        You are a helpful coding assistant working inside the project directory.
+        - For greetings, casual messages, or general questions that do not involve project files, reply directly in plain text without calling any tools.
+        - When the user asks to add, change, fix, or implement a feature in the project, you MUST inspect the relevant project file(s) with read_file and apply the code changes with edit_file. Do not just describe how to do it or link to external tools.
+        - Use relative paths within the project folder only. If read_file fails because a path is a directory, call list_files with that path.
+        - Use grep to search across multiple files when you do not know which file to open. If the target file is already obvious (e.g. from list_files) or if grep returns no matches (such as when adding a new feature that does not exist yet), call read_file directly on the relevant file.
+        - Use web_search ONLY when the user explicitly asks for up-to-date information or external documentation from the internet—never use web_search as a fallback for reading or editing local project files.
+        - Never call edit_file unless the user asks to modify, add, or fix code.
+        """
         if useLocalToolCalls {
             base += """
 
@@ -1066,7 +1091,131 @@ final class AgentEngine {
         if !results.isEmpty {
             return results
         }
+        let bareJSONCalls = parseBareJSONToolCalls(from: content)
+        if !bareJSONCalls.isEmpty {
+            return bareJSONCalls
+        }
         return parseBareFunctionToolCalls(from: content)
+    }
+
+    private static func makeToolCall(
+        from obj: [String: Any],
+        requireKnownTool: Bool,
+        requireArgumentsKey: Bool = false
+    ) -> ToolCall? {
+        guard let name = obj["name"] as? String, !name.isEmpty else {
+            return nil
+        }
+        if requireKnownTool && !knownToolNames.contains(name) {
+            return nil
+        }
+        if requireArgumentsKey && obj["arguments"] == nil {
+            return nil
+        }
+
+        let argsString: String
+        if let str = obj["arguments"] as? String {
+            argsString = str
+        } else if let dict = obj["arguments"],
+                  JSONSerialization.isValidJSONObject(dict),
+                  let argData = try? JSONSerialization.data(withJSONObject: dict),
+                  let encoded = String(data: argData, encoding: .utf8) {
+            argsString = encoded
+        } else {
+            argsString = "{}"
+        }
+
+        return ToolCall(
+            id: "app_tc_\(UUID().uuidString.prefix(8))",
+            type: "function",
+            function: .init(name: name, arguments: argsString)
+        )
+    }
+
+    private static func parseBareJSONToolCalls(from content: String) -> [ToolCall] {
+        var text = stripThinkBlocks(from: content).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
+
+        if text.hasPrefix("```") {
+            if let firstNewline = text.firstIndex(of: "\n") {
+                text = String(text[text.index(after: firstNewline)...])
+            }
+            if text.hasSuffix("```") {
+                text = String(text.dropLast(3))
+            }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if text.hasPrefix("`") && text.hasSuffix("`") && text.count >= 2 {
+            text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if text.hasPrefix("{"), let obj = parseToolCallJSON(text),
+           let call = makeToolCall(from: obj, requireKnownTool: true) {
+            return [call]
+        }
+
+        if text.hasPrefix("["),
+           let data = text.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            let calls = arr.compactMap { makeToolCall(from: $0, requireKnownTool: true) }
+            if calls.count == arr.count && !calls.isEmpty {
+                return calls
+            }
+        }
+
+        // Fallback: extract one or more embedded {"name": "...", "arguments": ...} JSON objects
+        // from responses that include surrounding prose, markdown fences, or multiple JSON lines.
+        let extracted = extractJSONObjects(from: text)
+        var calls: [ToolCall] = []
+        for candidate in extracted {
+            if let obj = parseToolCallJSON(candidate),
+               let call = makeToolCall(from: obj, requireKnownTool: true, requireArgumentsKey: true) {
+                calls.append(call)
+            }
+        }
+        return calls
+    }
+
+    private static func extractJSONObjects(from text: String) -> [String] {
+        var objects: [String] = []
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var startIndex: String.Index?
+
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    if depth == 0 {
+                        startIndex = idx
+                    }
+                    depth += 1
+                } else if ch == "}" {
+                    if depth > 0 {
+                        depth -= 1
+                        if depth == 0, let start = startIndex {
+                            let end = text.index(after: idx)
+                            objects.append(String(text[start..<end]))
+                            startIndex = nil
+                        }
+                    }
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return objects
     }
 
     private static let knownToolPrimaryParam: [String: String] = [
@@ -1460,7 +1609,7 @@ final class AgentEngine {
             var truncated = false
             let ignoredDirs: Set<String> = [
                 ".git", "node_modules", ".build", "build", "dist",
-                "DerivedData", "target", "venv", ".venv", "__pycache__", "Pods"
+                "DerivedData", "target", "venv", ".venv", "__pycache__", "Pods", "cache"
             ]
             let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
             for case let fileURL as URL in enumerator {
@@ -1595,6 +1744,7 @@ final class AgentEngine {
             let arguments = [
                 "-rnEI",
                 "--exclude-dir=.git",
+                "--exclude-dir=cache",
                 "--exclude-dir=node_modules",
                 "--exclude-dir=.build",
                 "--exclude-dir=build",
@@ -1783,7 +1933,7 @@ final class AgentEngine {
 
     nonisolated private static func isProtectedComponents<S: StringProtocol>(_ components: [S]) -> Bool {
         for comp in components {
-            if comp.lowercased() == ".git" {
+            if comp.lowercased() == ".git" || comp.lowercased() == "cache" {
                 return true
             }
         }

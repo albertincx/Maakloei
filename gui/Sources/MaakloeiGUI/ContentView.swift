@@ -16,6 +16,7 @@ struct ContentView: View {
     @StateObject private var audioRecorder: AudioRecorder = AudioRecorder()
     @State private var recordingFileName: String? = nil
     @State private var showSettings: Bool = false
+    @State private var showConnectionsMarketplace: Bool = false
     @State private var connectURL: String = ""
     @State private var rapidModels: [RapidMLXModel] = []
     @State private var isFetchingRapidModels: Bool = false
@@ -359,8 +360,18 @@ struct ContentView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Connect to Server")
-                        .font(.subheadline.weight(.semibold))
+                    HStack {
+                        Text("Connect to Server")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button {
+                            showConnectionsMarketplace = true
+                        } label: {
+                            Label("Marketplace", systemImage: "storefront")
+                        }
+                        .controlSize(.small)
+                        .help("Browse OpenAI-compatible AI provider presets")
+                    }
 
                     HStack(spacing: 8) {
                         TextField("http://127.0.0.1:8082", text: $connectURL)
@@ -547,6 +558,16 @@ struct ContentView: View {
             .padding(16)
         }
         .frame(width: 460)
+        .sheet(isPresented: $showConnectionsMarketplace) {
+            ConnectionsMarketplaceSheet(
+                currentBaseURL: connectURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? engine.baseURL
+                    : connectURL
+            ) { selectedURL in
+                connectURL = selectedURL
+                showConnectionsMarketplace = false
+            }
+        }
         .task {
             await checkRapidMLXProxyStatus()
         }
@@ -1871,5 +1892,229 @@ class AudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     
     func audioRecorderPlayWasRequested() {
         audioRecorder?.record()
+    }
+}
+
+private struct ConnectionProviderPreset: Identifiable {
+    let id: String
+    let name: String
+    let baseURL: String
+    let icon: String
+    let subtitle: String
+    let requiresAccountID: Bool
+
+    static let all: [ConnectionProviderPreset] = [
+        ConnectionProviderPreset(
+            id: "google-ai-studio",
+            name: "Google AI Studio",
+            baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+            icon: "sparkles",
+            subtitle: "Gemini models via OpenAI-compatible API",
+            requiresAccountID: false
+        ),
+        ConnectionProviderPreset(
+            id: "openrouter",
+            name: "OpenRouter",
+            baseURL: "https://openrouter.ai/api/v1",
+            icon: "arrow.triangle.branch",
+            subtitle: "Unified API for multiple AI providers",
+            requiresAccountID: false
+        ),
+        ConnectionProviderPreset(
+            id: "groq",
+            name: "Groq",
+            baseURL: "https://api.groq.com/openai/v1",
+            icon: "bolt.fill",
+            subtitle: "Ultra-fast LPU inference",
+            requiresAccountID: false
+        ),
+        ConnectionProviderPreset(
+            id: "cerebras",
+            name: "Cerebras",
+            baseURL: "https://api.cerebras.ai/v1",
+            icon: "cpu.fill",
+            subtitle: "Wafer-scale high-speed inference",
+            requiresAccountID: false
+        ),
+        ConnectionProviderPreset(
+            id: "cloudflare-workers-ai",
+            name: "Cloudflare Workers AI",
+            baseURL: "https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1",
+            icon: "cloud.fill",
+            subtitle: "Serverless edge AI models",
+            requiresAccountID: true
+        ),
+        ConnectionProviderPreset(
+            id: "nvidia-nim",
+            name: "NVIDIA NIM",
+            baseURL: "https://integrate.api.nvidia.com/v1",
+            icon: "gpu",
+            subtitle: "NVIDIA hosted foundation models",
+            requiresAccountID: false
+        ),
+        ConnectionProviderPreset(
+            id: "sambanova",
+            name: "SambaNova",
+            baseURL: "https://api.sambanova.ai/v1",
+            icon: "waveform.path.ecg",
+            subtitle: "Fast RDU cloud inference",
+            requiresAccountID: false
+        ),
+        ConnectionProviderPreset(
+            id: "cohere",
+            name: "Cohere",
+            baseURL: "https://api.cohere.ai/compatibility/v1",
+            icon: "text.bubble.fill",
+            subtitle: "Command models via OpenAI compatibility API",
+            requiresAccountID: false
+        ),
+    ]
+}
+
+private struct ConnectionsMarketplaceSheet: View {
+    let currentBaseURL: String
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText: String = ""
+    @State private var cloudflareAccountID: String = ""
+
+    private var filteredProviders: [ConnectionProviderPreset] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return ConnectionProviderPreset.all }
+        return ConnectionProviderPreset.all.filter {
+            $0.name.lowercased().contains(q)
+                || $0.baseURL.lowercased().contains(q)
+                || $0.subtitle.lowercased().contains(q)
+        }
+    }
+
+    private func normalized(_ url: String) -> String {
+        var s = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s.lowercased()
+    }
+
+    private func resolvedURL(for provider: ConnectionProviderPreset) -> String {
+        if provider.requiresAccountID {
+            let trimmed = cloudflareAccountID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return provider.baseURL.replacingOccurrences(of: "{ACCOUNT_ID}", with: trimmed)
+            }
+        }
+        return provider.baseURL
+    }
+
+    private func isActive(_ provider: ConnectionProviderPreset) -> Bool {
+        let current = normalized(currentBaseURL)
+        guard !current.isEmpty else { return false }
+        if provider.requiresAccountID {
+            return current.hasPrefix("https://api.cloudflare.com/client/v4/accounts/")
+                && current.hasSuffix("/ai/v1")
+        }
+        return current == normalized(provider.baseURL)
+    }
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label("Connections Marketplace", systemImage: "storefront")
+                    .font(.headline)
+                Spacer()
+                Button("Close") {
+                    dismiss()
+                }
+                .keyboardShortcut(.escape, modifiers: [])
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("Search providers…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(filteredProviders) { provider in
+                            let active = isActive(provider)
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: provider.icon)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 24, height: 24)
+                                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(provider.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(provider.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer(minLength: 0)
+
+                                    if active {
+                                        Text("Active")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green.opacity(0.14), in: Capsule())
+                                    }
+                                }
+
+                                Text(provider.baseURL)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+
+                                if provider.requiresAccountID {
+                                    TextField("Cloudflare Account ID", text: $cloudflareAccountID)
+                                        .textFieldStyle(.roundedBorder)
+                                        .controlSize(.small)
+                                }
+
+                                HStack {
+                                    Spacer()
+                                    Button(active ? "Selected" : "Use") {
+                                        onSelect(resolvedURL(for: provider))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color(nsColor: .controlBackgroundColor))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(active ? Color.accentColor.opacity(0.6) : Color.secondary.opacity(0.2), lineWidth: 1)
+                            )
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .padding(16)
+        }
+        .frame(width: 600, height: 480)
     }
 }
